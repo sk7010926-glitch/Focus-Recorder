@@ -12,30 +12,14 @@ test.describe('Webcam Multi-Laptop & Device Compatibility', () => {
         webcamId: 'old-laptop-webcam-id',
       }));
 
-      // Mock mediaDevices on Laptop B with its own cameras
-      const fakeStream = {
-        active: true,
-        getTracks: () => [
-          {
-            kind: 'video',
-            label: 'Integrated Camera (Laptop B)',
-            stop: () => {},
-            getVideoTracks: () => [],
-            addEventListener: () => {},
-            removeEventListener: () => {},
-          }
-        ],
-        getVideoTracks: () => [
-          {
-            kind: 'video',
-            label: 'Integrated Camera (Laptop B)',
-            stop: () => {},
-            addEventListener: () => {},
-            removeEventListener: () => {},
-          }
-        ],
-        getAudioTracks: () => [],
-      };
+      // Create a genuine MediaStream using canvas.captureStream
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#10b981';
+      ctx.fillRect(0, 0, 640, 480);
+      const realMediaStream = canvas.captureStream(30);
 
       navigator.mediaDevices.enumerateDevices = async () => [
         { deviceId: 'laptop-b-builtin-cam', kind: 'videoinput', label: 'Integrated Camera (Laptop B)' },
@@ -50,7 +34,7 @@ test.describe('Webcam Multi-Laptop & Device Compatibility', () => {
           err.name = 'OverconstrainedError';
           throw err;
         }
-        return fakeStream;
+        return realMediaStream;
       };
     });
 
@@ -142,15 +126,16 @@ test.describe('Webcam Multi-Laptop & Device Compatibility', () => {
         { deviceId: 'realtek-mic-id', kind: 'audioinput', label: 'Realtek Audio Mic' }
       ];
 
-      navigator.mediaDevices.getUserMedia = async () => ({
-        getTracks: () => [{ stop: () => {} }]
-      });
+      const canvas = document.createElement('canvas');
+      const realMediaStream = canvas.captureStream(30);
+      navigator.mediaDevices.getUserMedia = async () => realMediaStream;
     });
 
     await page.goto('/settings');
 
-    // Both cameras should be populated in the dropdown
-    const webcamSelect = page.locator('select').nth(1); // Default webcam select
+    // Default webcam select is in the row labeled "Default webcam"
+    const webcamRow = page.locator('.setting-row', { hasText: 'Default webcam' });
+    const webcamSelect = webcamRow.locator('select');
     await expect(webcamSelect).toBeVisible();
 
     // Check options
