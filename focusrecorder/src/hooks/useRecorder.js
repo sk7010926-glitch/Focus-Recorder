@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { useLocation } from "react-router-dom";
 import { saveRecording } from "../services/db";
 import fixWebmDuration from "fix-webm-duration";
-import { loadSettings } from "../services/settings";
+import { loadSettings, saveSettings } from "../services/settings";
 import { convertToMp4, preloadFFmpeg } from "../utils/mp4Converter";
 
 const QUALITY_MAP = {
@@ -499,6 +499,7 @@ export function useRecorder() {
   const [error, setError] = useState(null);
   const [warning, setWarning] = useState(null);
   const [camReady, setCamReady] = useState(true);
+  const [availableWebcams, setAvailableWebcams] = useState([]);
 
   // Pending recording when autoSave is off
   const [pendingRecording, setPendingRecording] = useState(null);
@@ -656,10 +657,22 @@ export function useRecorder() {
   // ── Camera error helper ────────────────────────────────────────────────────
   const formatCameraError = (err) => {
     if (!err) return "Camera error occurred.";
-    if (err.message === "SECURE_CONTEXT_REQUIRED" || err.message === "MEDIA_DEVICES_UNSUPPORTED") {
-      return "Camera requires a secure connection (HTTPS or localhost). Please open FocusRecorder via HTTPS.";
-    }
     const name = err.name || "";
+    const msg = err.message || "";
+    console.error("[WEBCAM] Camera error:", err);
+    console.error("[WEBCAM] Error name:", name);
+    console.error("[WEBCAM] Error message:", msg);
+
+    if (
+      msg === "SECURE_CONTEXT_REQUIRED" ||
+      name === "SecurityError" ||
+      (typeof window !== "undefined" && window.isSecureContext === false)
+    ) {
+      return "Camera requires HTTPS. Please open the secure HTTPS version of FocusRecorder.";
+    }
+    if (msg === "MEDIA_DEVICES_UNSUPPORTED" || name === "TypeError") {
+      return "MediaDevices or getUserMedia is unavailable or not supported in this browser.";
+    }
     if (name === "NotAllowedError" || name === "PermissionDeniedError") {
       return "Camera permission denied. Please allow camera access in your browser address bar and system settings.";
     }
@@ -675,102 +688,212 @@ export function useRecorder() {
     if (name === "AbortError") {
       return "Camera access request was aborted. Please try again.";
     }
-    return `Camera error: ${err.message || name || "Unable to start webcam"}`;
+    return `Camera error: ${msg || name || "Unable to start webcam"}`;
   };
 
   // ── Webcam startup ────────────────────────────────────────────────────────
-  const startCamStream = useCallback(async () => {
-    if (typeof window !== "undefined" && window.isSecureContext === false) {
-      throw new Error("SECURE_CONTEXT_REQUIRED");
+  const startCamStream = useCallback(async (requestedDeviceId) => {
+    const isSecure = typeof window !== "undefined" ? window.isSecureContext : true;
+    console.log("[WEBCAM] Secure context:", isSecure);
+    if (isSecure === false) {
+      const err = new Error("SECURE_CONTEXT_REQUIRED");
+      err.name = "SecurityError";
+      throw err;
     }
     if (!navigator?.mediaDevices?.getUserMedia) {
-      throw new Error("MEDIA_DEVICES_UNSUPPORTED");
+      const err = new Error("MEDIA_DEVICES_UNSUPPORTED");
+      err.name = "TypeError";
+      throw err;
     }
 
-    const preferredId = camDeviceIdRef.current;
+    const currentSettings = loadSettings();
     const targetFps = fpsRef.current || 30;
 
-    // Check if preferredId actually exists on this laptop
-    let verifiedCamId = null;
+    // 1. Enumerate currently available video devices
+    let currentVideoDevices = [];
     try {
       if (navigator.mediaDevices.enumerateDevices) {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const videoDevices = devices.filter(d => d.kind === "videoinput");
-        if (videoDevices.length > 0) {
-          const found = preferredId ? videoDevices.find(d => d.deviceId === preferredId) : null;
-          if (found) {
-            verifiedCamId = found.deviceId;
-          }
-        }
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        currentVideoDevices = devs.filter((d) => d.kind === "videoinput");
       }
     } catch (enumErr) {
-      console.warn("[FocusRecorder] enumerateDevices warning:", enumErr);
+      console.warn("[WEBCAM] Initial enumerateDevices warning:", enumErr);
+    }
+    console.log(
+      "[WEBCAM] Available video devices:",
+      currentVideoDevices.map((d) => ({ deviceId: d.deviceId, label: d.label }))
+    );
+
+    // 2. Determine target deviceId:
+    // Priority: explicitly requested -> saved webcamId -> first available device
+    const candidateId =
+      requestedDeviceId !== undefined
+        ? requestedDeviceId
+        : currentSettings.webcamId || camDeviceIdRef.current || "";
+
+    const verifiedDevice =
+      candidateId && currentVideoDevices.length > 0
+        ? currentVideoDevices.find((d) => d.deviceId === candidateId)
+        : null;
+
+    let targetDeviceId = "";
+    if (verifiedDevice && verifiedDevice.deviceId) {
+      targetDeviceId = verifiedDevice.deviceId;
+    } else if (currentVideoDevices.length > 0 && currentVideoDevices[0].deviceId) {
+      targetDeviceId = currentVideoDevices[0].deviceId;
     }
 
-    const tryGet = async (constraints) => navigator.mediaDevices.getUserMedia(constraints);
+    console.log("[WEBCAM] Selected device:", targetDeviceId || "(default / unconstrained)");
+    console.log("[WEBCAM] Permission request started");
+    console.log("[WEBCAM] getUserMedia started");
 
-    // Tier 1: Try with ideal resolution (1280x720) and ideal framerate
-    try {
-      const videoCon = verifiedCamId
-        ? { deviceId: { ideal: verifiedCamId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: targetFps } }
-        : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: targetFps }, facingMode: "user" };
-      return await tryGet({ video: videoCon, audio: false });
-    } catch (tier1Err) {
-      console.warn("[FocusRecorder] Tier 1 camera request failed:", tier1Err.name || tier1Err.message);
-      if (tier1Err.name === "NotAllowedError" || tier1Err.name === "NotReadableError") {
-        throw tier1Err;
+    let stream = null;
+
+    // If we have a verified deviceId, try with ideal deviceId constraint
+    if (targetDeviceId) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            deviceId: { ideal: targetDeviceId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: targetFps }
+          },
+          audio: false
+        });
+      } catch (devErr) {
+        console.warn(
+          "[WEBCAM] getUserMedia with targetDeviceId failed, attempting fallback:",
+          devErr.name,
+          devErr.message
+        );
+        // If permission was explicitly denied or blocked by security, rethrow
+        if (
+          devErr.name === "NotAllowedError" ||
+          devErr.name === "PermissionDeniedError" ||
+          devErr.name === "SecurityError"
+        ) {
+          throw devErr;
+        }
       }
     }
 
-    // Tier 2: Try with verified deviceId only (relaxed constraints)
-    try {
-      const videoCon = verifiedCamId
-        ? { deviceId: { ideal: verifiedCamId } }
-        : true;
-      return await tryGet({ video: videoCon, audio: false });
-    } catch (tier2Err) {
-      console.warn("[FocusRecorder] Tier 2 camera request failed:", tier2Err.name || tier2Err.message);
-      if (tier2Err.name === "NotAllowedError" || tier2Err.name === "NotReadableError") {
-        throw tier2Err;
+    // Fallback: Robust unconstrained request (video: true, audio: false)
+    if (!stream) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false
+        });
+      } catch (fallbackErr) {
+        console.error(
+          "[WEBCAM] getUserMedia unconstrained failed:",
+          fallbackErr.name,
+          fallbackErr.message
+        );
+        throw fallbackErr;
       }
     }
 
-    // Tier 3: Ultimate fallback — plain video: true without any deviceId or resolution constraints
-    return await tryGet({ video: true, audio: false });
+    console.log("[WEBCAM] getUserMedia success");
+
+    // 3. Inspect active camera track
+    const activeTrack = stream.getVideoTracks()[0];
+    const trackSettings = activeTrack?.getSettings?.() || {};
+    const actualDeviceId = trackSettings.deviceId || "";
+    console.log("[WEBCAM] Active track deviceId:", actualDeviceId, "label:", activeTrack?.label);
+
+    // 4. Enumerate devices again now that permission is definitely granted
+    try {
+      if (navigator.mediaDevices.enumerateDevices) {
+        const freshDevs = await navigator.mediaDevices.enumerateDevices();
+        const freshVideoDevs = freshDevs.filter((d) => d.kind === "videoinput");
+        console.log(
+          "[WEBCAM] Post-permission available devices:",
+          freshVideoDevs.map((d) => ({ deviceId: d.deviceId, label: d.label }))
+        );
+        setAvailableWebcams(freshVideoDevs);
+
+        // Auto-heal stale deviceId in settings:
+        if (
+          currentSettings.webcamId &&
+          !freshVideoDevs.some((d) => d.deviceId === currentSettings.webcamId)
+        ) {
+          console.log(
+            "[WEBCAM] Auto-healing stale webcamId from settings:",
+            currentSettings.webcamId,
+            "->",
+            actualDeviceId
+          );
+          const healed = { ...currentSettings, webcamId: actualDeviceId };
+          saveSettings(healed);
+          camDeviceIdRef.current = actualDeviceId;
+        } else if (!currentSettings.webcamId && actualDeviceId) {
+          camDeviceIdRef.current = actualDeviceId;
+        }
+      }
+    } catch (postEnumErr) {
+      console.warn("[WEBCAM] Post-permission enumerate warning:", postEnumErr);
+    }
+
+    return stream;
   }, []);
 
   const attachAndWatchCamRef = useRef(null);
-  const attachAndWatchCam = useCallback((stream) => {
-    camStreamRef.current = stream;
-    const vid = camVideoRef.current;
-    if (vid) {
-      vid.srcObject = stream;
-      vid.play().catch(e => console.warn("Webcam play blocked:", e.message));
-    }
-    stream.getVideoTracks().forEach(track => {
-      track.onended = () => {
-        if (!camStreamRef.current) return;
-        startCamStream()
-          .then(s => attachAndWatchCamRef.current?.(s))
-          .catch(() => { if (camVideoRef.current) camVideoRef.current.srcObject = null; });
-      };
-    });
-  }, [startCamStream]);
+  const attachAndWatchCam = useCallback(
+    (stream) => {
+      // Clean up previous stream tracks if replacing
+      if (camStreamRef.current && camStreamRef.current !== stream) {
+        camStreamRef.current.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+      }
+      camStreamRef.current = stream;
+      const vid = camVideoRef.current;
+      if (vid) {
+        vid.srcObject = stream;
+        const playPromise = vid.play();
+        if (playPromise !== undefined) {
+          playPromise.catch((e) => console.warn("[WEBCAM] video.play() warning:", e.message));
+        }
+      }
+      stream.getVideoTracks().forEach((track) => {
+        track.onended = () => {
+          console.warn("[WEBCAM] Active camera track ended unexpectedly");
+          if (!camStreamRef.current) return;
+          startCamStream()
+            .then((s) => attachAndWatchCamRef.current?.(s))
+            .catch((err) => {
+              console.error("[WEBCAM] Failed to recover after track ended:", err);
+              if (camVideoRef.current) camVideoRef.current.srcObject = null;
+              setError(formatCameraError(err));
+              setCamOn(false);
+            });
+        };
+      });
+    },
+    [startCamStream]
+  );
 
-  useEffect(() => { attachAndWatchCamRef.current = attachAndWatchCam; }, [attachAndWatchCam]);
+  useEffect(() => {
+    attachAndWatchCamRef.current = attachAndWatchCam;
+  }, [attachAndWatchCam]);
 
   useEffect(() => {
     if (camOn) {
       let resolveInit;
-      camInitPromiseRef.current = new Promise(r => { resolveInit = r; });
+      camInitPromiseRef.current = new Promise((r) => {
+        resolveInit = r;
+      });
       startCamStream()
-        .then(stream => {
+        .then((stream) => {
           setCamReady(false);
           attachAndWatchCam(stream);
           Promise.resolve().then(() => setCamReady(true));
           resolveInit();
         })
-        .catch(err => {
+        .catch((err) => {
           setCamOn(false);
           Promise.resolve().then(() => setCamReady(true));
           resolveInit();
@@ -778,7 +901,10 @@ export function useRecorder() {
         });
     } else {
       if (camStreamRef.current) {
-        camStreamRef.current.getTracks().forEach(t => { t.onended = null; t.stop(); });
+        camStreamRef.current.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         camStreamRef.current = null;
       }
       if (camVideoRef.current) camVideoRef.current.srcObject = null;
@@ -787,6 +913,95 @@ export function useRecorder() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camOn]);
+
+  // ── Camera Switching Helper ───────────────────────────────────────────────
+  const switchWebcam = useCallback(
+    async (newDeviceId) => {
+      console.log("[WEBCAM] Switching webcam to:", newDeviceId);
+      camDeviceIdRef.current = newDeviceId;
+      const cur = loadSettings();
+      saveSettings({ ...cur, webcamId: newDeviceId });
+
+      if (!camOnRef.current) return;
+
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        camStreamRef.current = null;
+      }
+      if (camVideoRef.current) camVideoRef.current.srcObject = null;
+
+      try {
+        const newStream = await startCamStream(newDeviceId);
+        attachAndWatchCam(newStream);
+      } catch (err) {
+        console.warn("[WEBCAM] Switching to device failed, falling back to any available camera:", err);
+        try {
+          const fallbackStream = await startCamStream("");
+          attachAndWatchCam(fallbackStream);
+        } catch (fallbackErr) {
+          setCamOn(false);
+          setError(formatCameraError(fallbackErr));
+        }
+      }
+    },
+    [startCamStream, attachAndWatchCam]
+  );
+
+  // ── Listen for device changes (connect / disconnect) ──────────────────────
+  useEffect(() => {
+    const handleDeviceChange = async () => {
+      if (!navigator?.mediaDevices?.enumerateDevices) return;
+      try {
+        const allDevs = await navigator.mediaDevices.enumerateDevices();
+        const videoDevs = allDevs.filter((d) => d.kind === "videoinput");
+        console.log(
+          "[WEBCAM] devicechange event detected:",
+          videoDevs.map((d) => ({ deviceId: d.deviceId, label: d.label }))
+        );
+        setAvailableWebcams(videoDevs);
+
+        if (camOnRef.current && camStreamRef.current) {
+          const currentTrack = camStreamRef.current.getVideoTracks()[0];
+          const currentTrackSettings = currentTrack?.getSettings?.() || {};
+          const currentId = currentTrackSettings.deviceId;
+
+          // If the currently playing camera was disconnected:
+          if (currentId && !videoDevs.some((d) => d.deviceId === currentId)) {
+            console.warn("[WEBCAM] Active camera disconnected, falling back to first available camera...");
+            if (videoDevs.length > 0) {
+              try {
+                const newStream = await startCamStream();
+                attachAndWatchCam(newStream);
+              } catch (err) {
+                setError(formatCameraError(err));
+              }
+            } else {
+              if (camStreamRef.current) {
+                camStreamRef.current.getTracks().forEach((t) => {
+                  t.onended = null;
+                  t.stop();
+                });
+                camStreamRef.current = null;
+              }
+              if (camVideoRef.current) camVideoRef.current.srcObject = null;
+              setCamOn(false);
+              setError("No camera found. Please connect a built-in or USB webcam and ensure it is enabled.");
+            }
+          }
+        }
+      } catch (e) {
+        console.warn("[WEBCAM] devicechange listener error:", e);
+      }
+    };
+
+    if (navigator?.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
+      return () => navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+    }
+  }, [startCamStream, attachAndWatchCam]);
 
   // ── startRecording ────────────────────────────────────────────────────────
   const startRecording = useCallback(async () => {
@@ -1445,6 +1660,8 @@ export function useRecorder() {
     micOn, setMicOn,
     audioOn, setAudioOn,
     camOn, setCamOn,
+    availableWebcams,
+    switchWebcam,
     countdown,
     clickHighlightOn,
     showCursorOn,

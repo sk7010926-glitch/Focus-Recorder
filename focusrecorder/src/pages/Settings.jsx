@@ -93,7 +93,7 @@ function Settings() {
     async function enumerate() {
       try {
         if (typeof window !== "undefined" && window.isSecureContext === false) {
-          setDevError("Camera and microphone require a secure context (HTTPS or localhost).");
+          setDevError("Camera requires HTTPS. Please open the secure HTTPS version of FocusRecorder.");
           return;
         }
         if (!navigator?.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
