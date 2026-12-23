@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FocusRecorder Phase 3 — Local Summarization PoC</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0e1116;
+        --panel: #161b22;
+        --border: #2a3240;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok: #3fb950;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        padding: 24px;
+      }
+      .wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 16px; }
+      .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+      h1 { margin: 0 0 6px; font-size: 20px; }
+      .meta { color: var(--muted); font-size: 13px; }
+      .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      select, button {
+        border-radius: 6px;
+        padding: 8px 12px;
+        font-size: 13px;
+        border: 1px solid var(--border);
+      }
+      select { background: var(--bg); color: var(--text); }
+      button { background: var(--accent); color: #08111d; border: 0; font-weight: 600; cursor: pointer; }
+      button.secondary { background: #263040; color: var(--text); }
+      textarea {
+        width: 100%;
+        min-height: 120px;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px;
+        font-family: Consolas, monospace;
+        font-size: 12px;
+      }
+      pre {
+        margin: 0;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        max-height: 360px;
+        overflow: auto;
+      }
+      .pill {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 12px;
+        border: 1px solid var(--border);
+        color: var(--ok);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="card">
+        <h1>FocusRecorder Phase 3 — Browser-Local Multimodal Summarization PoC</h1>
+        <div class="meta">
+          Compares deterministic extractive MMR + multimodal grounding against local ONNX seq2seq/instruct models.
+          <span class="pill" id="coiBadge">COOP/COEP: checking...</span>
+        </div>
+      </div>
+
+      <div class="card row">
+        <select id="scenarioSelect"></select>
+        <select id="modeSelect">
+          <option value="extractive">Extractive Multimodal MMR (0 MB)</option>
+          <option value="flan-t5-small">Xenova/flan-t5-small (q8 WASM)</option>
+          <option value="distilbart-cnn-6-6">Xenova/distilbart-cnn-6-6 (q8 WASM)</option>
+          <option value="qwen25-0.5b">Qwen2.5-0.5B-Instruct (q4 WASM)</option>
+        </select>
+        <button id="runBtn">Summarize</button>
+        <button id="disposeBtn" class="secondary">Dispose Models</button>
+      </div>
+
+      <div class="card">
+        <div class="meta" style="margin-bottom:6px;">Timeline Input JSON (Transcript + OCR segments)</div>
+        <textarea id="inputJson"></textarea>
+      </div>
+
+      <div class="card">
+        <div class="meta" id="statusLine">Idle. Ready.</div>
+      </div>
+
+      <div class="card">
+        <div class="meta" style="margin-bottom:6px;">Timestamped Summary &amp; Grounding Audit</div>
+        <pre id="outputPre">No summary generated yet.</pre>
+      </div>
+    </div>
+
+    <script type="module">
+      import { DOMAIN_SCENARIOS } from './fixtures.mjs';
+      import './summarizer-app.mjs';
+
+      document.getElementById('coiBadge').textContent = `crossOriginIsolated=${Boolean(window.crossOriginIsolated)}`;
+
+      const scenarioSelect = document.getElementById('scenarioSelect');
+      const modeSelect = document.getElementById('modeSelect');
+      const inputJson = document.getElementById('inputJson');
+      const statusLine = document.getElementById('statusLine');
+      const outputPre = document.getElementById('outputPre');
+
+      DOMAIN_SCENARIOS.forEach((sc, idx) => {
+        const opt = document.createElement('option');
+        opt.value = String(idx);
+        opt.textContent = `${sc.domain}: ${sc.title}`;
+        scenarioSelect.appendChild(opt);
+      });
+
+      function loadSelectedScenario() {
+        const sc = DOMAIN_SCENARIOS[Number(scenarioSelect.value)] ?? DOMAIN_SCENARIOS[0];
+        inputJson.value = JSON.stringify({
+          domain: sc.domain,
+          durationSec: sc.durationSec,
+          transcriptChunks: sc.transcriptChunks,
+          ocrSegments: sc.ocrSegments,
+        }, null, 2);
+      }
+      scenarioSelect.addEventListener('change', loadSelectedScenario);
+      loadSelectedScenario();
+
+      document.getElementById('runBtn').addEventListener('click', async () => {
+        const sc = DOMAIN_SCENARIOS[Number(scenarioSelect.value)];
+        const mode = modeSelect.value;
+        try {
+          const parsed = JSON.parse(inputJson.value);
+          statusLine.textContent = `Running ${mode}...`;
+          if (mode === 'extractive') {
+            const res = window.__focusSummary.runExtractiveSummarization(parsed, {
+              domain: parsed.domain ?? 'auto',
+              goldenFacts: sc?.goldenFacts ?? [],
+            });
+            statusLine.textContent = `Done in ${res.elapsedMs.toFixed(2)} ms | Hallucinations=${((res.audit.entityHallucinationRate ?? 0) * 100).toFixed(1)}% | KeyFacts=${((res.audit.keyFactCoverage ?? 0) * 100).toFixed(1)}%`;
+            outputPre.textContent = JSON.stringify(res, null, 2);
+          } else {
+            const res = await window.__focusSummary.runGenerativeSummarization(mode, parsed, {
+              domain: parsed.domain ?? 'auto',
+              goldenFacts: sc?.goldenFacts ?? [],
+            });
+            statusLine.textContent = `Done (${mode}) in ${res.raw.inferenceMs.toFixed(0)} ms | Raw Halluc=${((res.raw.audit.entityHallucinationRate ?? 0) * 100).toFixed(1)}% | Grounded Kept=${res.grounded.bullets.length}`;
+            outputPre.textContent = JSON.stringify(res, null, 2);
+          }
+        } catch (err) {
+          statusLine.textContent = `Error: ${err?.message ?? err}`;
+        }
+      });
+
+      document.getElementById('disposeBtn').addEventListener('click', async () => {
+        const res = await window.__focusSummary.disposeGenerativeModel();
+        statusLine.textContent = `Disposed ${res.disposed} model pipeline(s).`;
+      });
+    </script>
+  </body>
+</html>
