@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FocusRecorder Phase 6A — End-to-End Integration Readiness</title>
+    <script src="/vendor/tesseract/tesseract.min.js"></script>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0e1116;
+        --panel: #161b22;
+        --border: #2a3240;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok: #3fb950;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        padding: 24px;
+      }
+      .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+      .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+      h1 { margin: 0 0 6px; font-size: 20px; }
+      .meta { color: var(--muted); font-size: 13px; }
+      .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); color: var(--ok); }
+      pre {
+        margin: 0;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        max-height: 440px;
+        overflow: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="card">
+        <h1>FocusRecorder Phase 6A — End-to-End Post-Recording AI Pipeline</h1>
+        <div class="meta">
+          Sequential Scheduler (ASR -> terminate -> OCR -> terminate -> Summary -> Notes -> Multimodal) under Same-Origin CSP + COOP/COEP.
+          <span class="pill" id="coiBadge">checking...</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="meta" id="statusLine">Ready. Invoke via automated harness or console.</div>
+      </div>
+
+      <div class="card">
+        <pre id="outputPre">No E2E run executed yet.</pre>
+      </div>
+    </div>
+
+    <script type="module" src="./e2e-app.mjs"></script>
+  </body>
+</html>
