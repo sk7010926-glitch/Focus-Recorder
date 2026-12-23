@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FocusRecorder Phase 4 — Automatic Notes PoC</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0e1116;
+        --panel: #161b22;
+        --border: #2a3240;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok: #3fb950;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        padding: 24px;
+      }
+      .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+      .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+      h1 { margin: 0 0 6px; font-size: 20px; }
+      .meta { color: var(--muted); font-size: 13px; }
+      .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      select, button { border-radius: 6px; padding: 8px 12px; font-size: 13px; border: 1px solid var(--border); }
+      select { background: var(--bg); color: var(--text); }
+      button { background: var(--accent); color: #08111d; border: 0; font-weight: 600; cursor: pointer; }
+      textarea {
+        width: 100%;
+        min-height: 110px;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px;
+        font-family: Consolas, monospace;
+        font-size: 12px;
+      }
+      pre {
+        margin: 0;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        max-height: 420px;
+        overflow: auto;
+      }
+      .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); color: var(--ok); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="card">
+        <h1>FocusRecorder Phase 4 — Browser-Local Automatic Notes PoC</h1>
+        <div class="meta">
+          Structured topic segmentation, definitions, key points, examples, and syntax-preserved code blocks with timestamps &amp; citations.
+          <span class="pill" id="coiBadge">COOP/COEP: checking...</span>
+        </div>
+      </div>
+
+      <div class="card row">
+        <select id="scenarioSelect"></select>
+        <button id="runBtn">Generate Structured Notes</button>
+      </div>
+
+      <div class="card">
+        <div class="meta" style="margin-bottom:6px;">Timeline Input JSON (Transcript + OCR segments)</div>
+        <textarea id="inputJson"></textarea>
+      </div>
+
+      <div class="card">
+        <div class="meta" id="statusLine">Idle. Ready.</div>
+      </div>
+
+      <div class="card">
+        <div class="meta" style="margin-bottom:6px;">Structured Markdown Notes</div>
+        <pre id="markdownPre">No notes generated yet.</pre>
+      </div>
+    </div>
+
+    <script type="module">
+      import { DOMAIN_SCENARIOS } from '../summarization/fixtures.mjs';
+      import { HOLDOUT_SCENARIOS } from './holdout-fixtures.mjs';
+      import './notes-app.mjs';
+
+      document.getElementById('coiBadge').textContent = `crossOriginIsolated=${Boolean(window.crossOriginIsolated)}`;
+
+      const ALL_SAMPLES = [
+        ...DOMAIN_SCENARIOS.map((s) => ({ group: 'Dev', ...s })),
+        ...HOLDOUT_SCENARIOS.map((s) => ({ group: 'Holdout', ...s })),
+      ];
+
+      const scenarioSelect = document.getElementById('scenarioSelect');
+      const inputJson = document.getElementById('inputJson');
+      const statusLine = document.getElementById('statusLine');
+      const markdownPre = document.getElementById('markdownPre');
+
+      ALL_SAMPLES.forEach((sc, idx) => {
+        const opt = document.createElement('option');
+        opt.value = String(idx);
+        opt.textContent = `[${sc.group}] ${sc.domain}: ${sc.title}`;
+        scenarioSelect.appendChild(opt);
+      });
+
+      function loadSelected() {
+        const sc = ALL_SAMPLES[Number(scenarioSelect.value)] ?? ALL_SAMPLES[0];
+        inputJson.value = JSON.stringify({
+          domain: sc.domain,
+          durationSec: sc.durationSec,
+          transcriptChunks: sc.transcriptChunks,
+          ocrSegments: sc.ocrSegments,
+        }, null, 2);
+      }
+      scenarioSelect.addEventListener('change', loadSelected);
+      loadSelected();
+
+      document.getElementById('runBtn').addEventListener('click', () => {
+        const sc = ALL_SAMPLES[Number(scenarioSelect.value)];
+        try {
+          const parsed = JSON.parse(inputJson.value);
+          const res = window.__focusNotes.runAutomaticNotes(parsed, {
+            domain: parsed.domain ?? 'auto',
+            evalSpec: {
+              goldenFacts: sc?.goldenFacts ?? [],
+              expectedTopicStarts: sc?.expectedTopicStarts ?? [],
+              expectedCodeSnippets: sc?.expectedCodeSnippets ?? [],
+            },
+          });
+          statusLine.textContent = `Generated ${res.notes.topics.length} topics / ${res.quality.totalItems} items in ${res.notes.elapsedMs.toFixed(2)} ms | Halluc=${(res.quality.entityHallucinationRate * 100).toFixed(1)}% | FactCov=${((res.quality.factCoverage ?? 0) * 100).toFixed(1)}% (vs Summary=${((res.quality.summaryFactCoverage ?? 0) * 100).toFixed(1)}%)`;
+          markdownPre.textContent = res.notes.markdownNotes;
+        } catch (err) {
+          statusLine.textContent = `Error: ${err?.message ?? err}`;
+        }
+      });
+    </script>
+  </body>
+</html>
