@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useLocation } from "react-router-dom";
-import { saveRecording } from "../services/db";
+import { saveRecording, updateRecording } from "../services/db";
 import fixWebmDuration from "fix-webm-duration";
 import { loadSettings, saveSettings } from "../services/settings";
 import { convertToMp4, preloadFFmpeg } from "../utils/mp4Converter";
@@ -492,11 +492,13 @@ export function useRecorder() {
       } catch (e) {
         console.warn("Error stopping media recorder:", e);
         teardownAllStreams();
+        setCamOn(false);
         setStatus("idle");
         isStoppingRef.current = false;
       }
     } else {
       teardownAllStreams();
+      setCamOn(false);
       setStatus("idle");
       isStoppingRef.current = false;
     }
@@ -1230,6 +1232,16 @@ export function useRecorder() {
       recorder.onstop = async () => {
         console.log("[FocusRecorder] MediaRecorder.onstop fired — constructing final video file...");
         setStatus("saving");
+        setWarning(null);
+        setError(null);
+
+        // Immediately release camera, microphone, screen stream, AudioContext, and worker timers
+        // before IndexedDB persistence or MP4 conversion runs.
+        const capturedChunks = chunksRef.current;
+        chunksRef.current = [];
+        teardownAllStreams();
+        setCamOn(false);
+
         try {
           const startTime = recordingStartTimeRef.current || Date.now();
           // Use the wall-clock stop time captured at the exact moment stop() was requested,
@@ -1239,57 +1251,125 @@ export function useRecorder() {
           const activeRecordingMs = accumulatedMsRef.current;
           const durationMs = activeRecordingMs > 0 ? activeRecordingMs : wallClockMs;
 
-          const rawBlob = new Blob(chunksRef.current, { type: mimeType || "video/mp4" });
+          const rawBlob = new Blob(capturedChunks, { type: mimeType || "video/mp4" });
+          if (rawBlob.size === 0) {
+            throw new Error("Recorded video is empty (0 bytes).");
+          }
+
           const isNativeMp4 = (mimeType && mimeType.includes("mp4")) || (rawBlob.type && rawBlob.type.includes("mp4"));
 
           // Only patch WebM EBML header if recorded as WebM
           let sourceBlob = rawBlob;
           if (!isNativeMp4) {
-            sourceBlob = await fixDuration(rawBlob, durationMs);
+            try {
+              sourceBlob = await fixDuration(rawBlob, durationMs);
+            } catch (fixErr) {
+              console.warn("[FocusRecorder] WebM duration fix notice, using raw WebM:", fixErr);
+            }
+          }
+
+          const durationSecs = Math.round(durationMs / 1000);
+          const durationStr = formatTime(durationSecs);
+          const date = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+          const tagMode = captureMode === "window" ? "Window" : captureMode === "browser" ? "Tab" : "Screen";
+          const title = `${tagMode} Recording — ${date}`;
+          const sourceExt = isNativeMp4 ? "mp4" : "webm";
+
+          const currentSettings = loadSettings();
+          const autoSaveEnabled = currentSettings.autoSave !== false;
+
+          // Safeguard the original recorded blob in IndexedDB BEFORE attempting MP4 conversion
+          // so conversion timeouts, WASM worker crashes, or memory pressure never cause recording loss.
+          let savedId = null;
+          let idbSaveError = null;
+          if (autoSaveEnabled) {
+            try {
+              savedId = await saveRecording({
+                title,
+                blob: sourceBlob,
+                duration: durationStr,
+                date,
+                size: formatBytes(sourceBlob.size),
+                tag: tagMode,
+              });
+              console.log(`[FocusRecorder] Original recording safeguarded in Library (id=${savedId}, ${formatBytes(sourceBlob.size)}, .${sourceExt}).`);
+            } catch (dbErr) {
+              idbSaveError = dbErr;
+              console.error("[FocusRecorder] Initial Library save failed:", dbErr);
+            }
           }
 
           console.log(`[FocusRecorder] Recorded ${formatBytes(sourceBlob.size)} (${mimeType || "video/mp4"}), finalizing MP4...`);
 
           // Finalize into clean indexed MP4 (+faststart for instant random seeking)
           let finalBlob = sourceBlob;
+          let finalExt = sourceExt;
+          let fallbackNotice = null;
           try {
-            finalBlob = await convertToMp4(sourceBlob);
+            const convertedBlob = await convertToMp4(sourceBlob);
+            if (!convertedBlob || convertedBlob.size === 0) {
+              throw new Error("MP4 conversion returned an empty file.");
+            }
+            finalBlob = convertedBlob;
+            finalExt = "mp4";
             console.log(`[FocusRecorder] Final MP4 ready: ${formatBytes(finalBlob.size)}`);
+
+            if (savedId != null) {
+              try {
+                await updateRecording(savedId, {
+                  blob: finalBlob,
+                  size: formatBytes(finalBlob.size),
+                });
+              } catch (updateErr) {
+                console.warn("[FocusRecorder] Library MP4 update failed, keeping original blob in Library:", updateErr);
+                finalBlob = sourceBlob;
+                finalExt = sourceExt;
+                fallbackNotice = isNativeMp4
+                  ? "Saved original MP4 recording to Library (optimized file update failed)."
+                  : "Saved original recording in WebM format (optimized MP4 save failed).";
+              }
+            }
           } catch (convErr) {
-            console.warn("[FocusRecorder] MP4 finalize notice, using recorded blob:", convErr);
+            console.warn("[FocusRecorder] MP4 finalize notice, using safeguarded original blob:", convErr);
+            finalBlob = sourceBlob;
+            finalExt = sourceExt;
+            fallbackNotice = isNativeMp4
+              ? "Saved original MP4 recording (faststart optimization timed out or unavailable)."
+              : "Saved original recording in WebM format (MP4 conversion timed out or failed).";
           }
 
-          const durationSecs = Math.round(durationMs / 1000);
-          const durationStr = formatTime(durationSecs);
-          const date = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-          const sizeStr = formatBytes(finalBlob.size);
-          const tagMode = captureMode === "window" ? "Window" : captureMode === "browser" ? "Tab" : "Screen";
-          const title = `${tagMode} Recording — ${date}`;
+          if (fallbackNotice) {
+            setWarning(fallbackNotice);
+          }
 
-          const currentSettings = loadSettings();
+          const sizeStr = formatBytes(finalBlob.size);
           const recordData = { title, blob: finalBlob, duration: durationStr, date, size: sizeStr, tag: tagMode };
 
-          if (currentSettings.autoSave === false) {
+          if (!autoSaveEnabled) {
             console.log("[FocusRecorder] Auto-save disabled, holding in memory for user decision.");
-            setPendingRecording({ recordData, finalBlob });
+            setPendingRecording({ recordData, finalBlob, fileExt: finalExt });
             setStatus("completed");
           } else {
-            // Save MP4 blob into database for instant playback and smooth seeking
-            await saveRecording(recordData);
-            console.log(`[FocusRecorder] Saved video (${durationStr}, ${sizeStr}) successfully.`);
+            console.log(`[FocusRecorder] Saved video (${durationStr}, ${sizeStr}, .${finalExt}) successfully.`);
 
             // Trigger Desktop Notification if enabled
             if (currentSettings.notifications && typeof Notification !== "undefined" && Notification.permission === "granted") {
               try { new Notification("FocusRecorder", { body: "Recording saved to Library!" }); } catch { /* ignore */ }
             }
 
-            // Trigger download as .mp4
+            // Trigger download matching the actual blob format (.mp4 or .webm)
             const url = URL.createObjectURL(finalBlob);
             const a = document.createElement("a");
             a.href = url;
-            a.download = `focusrecorder-${Date.now()}.mp4`;
+            a.download = `focusrecorder-${Date.now()}.${finalExt}`;
+            document.body.appendChild(a);
             a.click();
+            document.body.removeChild(a);
             setTimeout(() => URL.revokeObjectURL(url), 60_000);
+
+            if (idbSaveError) {
+              setError(`Recording downloaded as .${finalExt}, but failed to save to Library: ${idbSaveError.message}`);
+            }
             setStatus("completed");
           }
         } catch (saveErr) {
@@ -1390,11 +1470,14 @@ export function useRecorder() {
         try { new Notification("FocusRecorder", { body: "Recording saved to Library!" }); } catch { /* ignore */ }
       }
 
+      const ext = pendingRecording.fileExt || (pendingRecording.finalBlob?.type?.includes("mp4") ? "mp4" : "webm");
       const url = URL.createObjectURL(pendingRecording.finalBlob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `focusrecorder-${Date.now()}.mp4`;
+      a.download = `focusrecorder-${Date.now()}.${ext}`;
+      document.body.appendChild(a);
       a.click();
+      document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
 
       setPendingRecording(null);
