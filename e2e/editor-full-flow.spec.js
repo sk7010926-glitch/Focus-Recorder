@@ -51,10 +51,9 @@ async function seedPlayableRecording(page, durationSec = 6) {
 
     const DB_NAME = 'focusrecorder';
     const STORE = 'recordings';
-    const VERSION = 1;
 
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, VERSION);
+      const req = indexedDB.open(DB_NAME);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
         if (!db.objectStoreNames.contains(STORE)) {
