@@ -1,0 +1,26 @@
+FocusRecorder Local AI Third-Party Assets Notice
+================================================
+
+All bundled files under public/ai-assets/ run locally in the browser with zero
+paid APIs or remote inference calls:
+
+1. @huggingface/transformers v3.8.1 & ONNX Runtime Web WASM
+   - Source: https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/
+   - License: Apache-2.0
+   - Files: transformers.min.js, ort-wasm-simd-threaded.jsep.{mjs,wasm}
+
+2. Xenova/whisper-tiny (Quantized INT8 ONNX conversion of OpenAI Whisper Tiny)
+   - Source: https://huggingface.co/Xenova/whisper-tiny
+   - License: MIT (OpenAI Whisper) / Apache-2.0 (Transformers.js ONNX export)
+   - Files: models/Xenova/whisper-tiny/* (41.60 MiB)
+
+3. Tesseract.js v5.1.1 & Tesseract.js-core v5.1.0
+   - Source: https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/
+             https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0/
+   - License: Apache-2.0
+   - Files: tesseract.min.js, worker.min.js, core/tesseract-core-*.wasm.js
+
+4. Tesseract English Language Model (tessdata fast/standard 4.0.0)
+   - Source: https://tessdata.projectnaptha.com/4.0.0/eng.traineddata.gz
+   - License: Apache-2.0
+   - File: tesseract/lang/eng.traineddata.gz
