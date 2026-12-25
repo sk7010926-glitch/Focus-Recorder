@@ -216,7 +216,7 @@ export function resolvePreprocessScale(width, height, options = {}) {
     if (height > 0 && height < 900) {
       factor = 2;
     } else if (height >= 900 && height <= 1200) {
-      factor = options.smallTextBoost ? 2 : 1;
+      factor = options.smallTextBoost ? 2 : 1.5;
     } else {
       factor = 1;
     }
@@ -269,6 +269,93 @@ export function preprocessFrameCanvas(sourceCanvas, targetCanvas, options = {}) 
   };
 }
 
+const UI_CHROME_LINE_RE = /^(?:File\s+Edit\s+(?:Selection|View|Go|Run)\b.*|EXPLORER|OUTLINE|TIMELINE|PROBLEMS|OUTPUT|DEBUG\s+CONSOLE|TERMINAL|Ln\s+\d+,\s*Col\s+\d+.*)$/i;
+const LEADING_BULLET_NOISE_RE = /^(?:[¢«»•·▪◦●○]+\s*|[+*]\s+(?=[A-Z0-9"'(]))/;
+
+function repairUnambiguousCodeGlyphs(line) {
+  return line
+    .replace(/(?<=(?:<=|>=|===|!==|==|!=|<|>|=|\(|\[|,|:)\s*)[©@](?=\s|[;),.\]]|$)/g, '0')
+    .replace(/[©@](?=\s*[;)\],])/g, '0');
+}
+
+function cleanLineWords(ln) {
+  const words = Array.isArray(ln?.words) ? ln.words : null;
+  if (!words || words.length === 0) return String(ln?.text ?? '').trim();
+
+  // Preserve code/content tokens while dropping faint sidebar/border debris separated by huge gaps
+  const kept = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    const t = String(w?.text ?? '').trim();
+    if (!t) continue;
+    const conf = Number.isFinite(w?.confidence) ? w.confidence : 100;
+
+    // Leading short sidebar fragment separated by >= 120px from a high-confidence main line
+    if (kept.length === 0 && i + 1 < words.length) {
+      const next = words[i + 1];
+      const gap = (next?.bbox?.x0 ?? 0) - (w?.bbox?.x1 ?? 0);
+      const nextConf = Number.isFinite(next?.confidence) ? next.confidence : 100;
+      const isShortNonCode = t.length <= 4 && !/[{}();=[\]]/.test(t) && !/^(?:if|for|try|let|var)$/i.test(t);
+      if (gap >= 100 && nextConf >= 75 && (conf < 86 || isShortNonCode)) {
+        continue;
+      }
+    }
+
+    if (conf < 32 && t.length <= 3 && !/[{}();=[\]0-9]/.test(t)) {
+      continue;
+    }
+    kept.push(t);
+  }
+  return kept.join(' ').trim();
+}
+
+/**
+ * Filter Tesseract desktop/IDE chrome artifacts, ultra-low-confidence gibberish,
+ * and stray bullet glyphs while preserving multi-line structure and real code tokens.
+ */
+export function cleanRecognizedOcrText(dataOrText) {
+  const hasLines = dataOrText && typeof dataOrText === 'object' && Array.isArray(dataOrText.lines) && dataOrText.lines.length > 0;
+  const rawEntries = hasLines
+    ? dataOrText.lines.map((ln) => ({
+        text: cleanLineWords(ln),
+        confidence: Number.isFinite(ln?.confidence) ? ln.confidence : 100,
+      }))
+    : String(typeof dataOrText === 'string' ? dataOrText : dataOrText?.text ?? '')
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map((line) => ({ text: line.trim(), confidence: 100 }));
+
+  const outLines = [];
+  for (const entry of rawEntries) {
+    let line = entry.text.replace(/\s+/g, ' ').trim();
+    if (!line) continue;
+
+    // Preserve standalone closing braces/parens; drop low-confidence gibberish lines
+    const isCodeDelimiter = /^[{}()[\];]+$/.test(line);
+    if (!isCodeDelimiter && entry.confidence < 45) {
+      continue;
+    }
+
+    if (UI_CHROME_LINE_RE.test(line)) {
+      continue;
+    }
+
+    line = line.replace(LEADING_BULLET_NOISE_RE, '').trim();
+    if (!line) continue;
+
+    line = repairUnambiguousCodeGlyphs(line);
+
+    // Drop pure non-alphanumeric symbol debris (unless valid code brace delimiter)
+    if (!isCodeDelimiter && !/[A-Za-z0-9]/.test(line)) {
+      continue;
+    }
+
+    outLines.push(line);
+  }
+
+  return outLines.join('\n').trim();
+}
+
 /**
  * Merge sequential frame OCR observations into finite, monotonic [start, end] segments.
  */
@@ -293,7 +380,8 @@ export function buildOcrSegments(frameObservations, totalDurationSec, options = 
       : Math.min(safeDuration || (start + sampleIntervalSec), start + sampleIntervalSec);
     const end = Math.max(start, Math.min(nextTs, safeDuration || nextTs));
 
-    const normText = normalizeOcrText(obs.text);
+    const rawClean = cleanRecognizedOcrText(obs.rawData ?? obs.text ?? '');
+    const normText = normalizeOcrText(rawClean);
     if (normText.length < minChars) {
       continue;
     }
@@ -322,7 +410,7 @@ export function buildOcrSegments(frameObservations, totalDurationSec, options = 
         end,
         timestamp: [start, end],
         text: normText,
-        rawText: String(obs.text ?? '').trim(),
+        rawText: rawClean,
         frameCount: 1,
         dedupFrames: obs.isDuplicate ? 1 : 0,
       });

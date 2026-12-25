@@ -6,13 +6,11 @@ import {
   splitAtomicStatements,
   classifyStatementCategory,
 } from './notesEngine.js';
-import { summarizeExtractive } from './extractiveSummarizer.js';
+import { summarizeExtractive, GREETING_FILLER_RE } from './extractiveSummarizer.js';
 import { contentTokens, extractVerifiableEntities } from './textMetrics.js';
 import { mapMultimodalItemsToEditedTimeline } from './timelineMapper.js';
 
 export { ingestMultimodalTimeline, mapMultimodalItemsToEditedTimeline };
-
-const GREETING_FILLER_RE = /^(?:good (?:morning|afternoon|evening)|hey (?:everyone|developers|team)|welcome (?:back|to)|thanks for (?:joining|hopping)|can everyone see|let me (?:check if|switch over|zoom)|hope everyone|sounds good|drop a comment|questions welcome|thank you and see you)\b/i;
 
 const NUMBER_WORDS = new Map([
   ['zero', '0'], ['one', '1'], ['two', '2'], ['three', '3'], ['four', '4'],
@@ -285,9 +283,14 @@ export function generateTimestampedMultimodalNotes(timelineInput, options = {}) 
         if (GREETING_FILLER_RE.test(st.cleanText) && extractVerifiableEntities(st.cleanText).length === 0) {
           continue;
         }
+        const normStmt = st.cleanText.toLowerCase().replace(/[:\-|]+$/, '').trim();
+        const normHead = heading.toLowerCase().replace(/[:\-|]+$/, '').trim();
+        if (!st.isCode && normStmt === normHead && grp.units.length > 0 && stmts.length > 1) {
+          continue;
+        }
         const stTokSet = new Set(contentTokens(st.cleanText));
         if (!st.isCode && stTokSet.size > 0) {
-          const dup = globalSeenTokenSets.some((prev) => jaccardSet(stTokSet, prev) >= 0.68);
+          const dup = globalSeenTokenSets.some((prev) => jaccardSet(stTokSet, prev) >= 0.62);
           if (dup) continue;
           globalSeenTokenSets.push(stTokSet);
         }

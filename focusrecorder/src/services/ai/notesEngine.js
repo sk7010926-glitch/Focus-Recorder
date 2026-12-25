@@ -6,27 +6,22 @@ import { tokens, contentTokens, extractVerifiableEntities } from './textMetrics.
 import {
   ingestMultimodalTimeline,
   summarizeExtractive,
+  GREETING_FILLER_RE,
+  cleanDisplayText,
+  looksLikeCodeBlock,
+  splitOcrFrameIntoTypedSegments,
 } from './extractiveSummarizer.js';
 
 export { normalizeActiveSegments, mapTranscriptToEditedTimeline, ingestMultimodalTimeline };
 
-const GREETING_FILLER_RE = /^(?:good (?:morning|afternoon|evening)|hey (?:everyone|developers|team)|welcome (?:back|to)|thanks for (?:joining|hopping)|can everyone see|let me (?:check if|switch over|zoom)|hope everyone|sounds good|drop a comment|questions welcome|thank you and see you)\b/i;
-
 const TRANSITION_CUE_RE = /^(?:now let us|moving on to|next topic|in summary|second bug|first bug|first decision|finally|key limitation|root cause|action summary|for phase 2|however,|in section|part \d)\b/i;
 
-const CODE_LINE_RE = /(?:^\s*(?:export|import|function|class|const|let|var|try|catch|finally|async|await|if|for|while|return)\b|=>|\{\s*\}|\w+\.\w+\([^)]*\)|^\s*node\s+\S+\.(?:mjs|js|ts))/;
+const DEFINITION_RE = /\b(?:defined as|is called|means(?:\s+that)?\b|refers to|requires strictly|formula|quorum rule|invariant|theorem|rule\b|target\s+(?:commit|heap|ram|accuracy|thresholds?)|thresholds?\b|policy\s*=|backoff\b.*\bfactor|q\s*=|f\s*=|t_[a-z]+\s*=)/i;
 
-const DEFINITION_RE = /\b(?:defined as|is called|means(?:\s+that)?\b|refers to|requires strictly|formula|quorum rule|invariant|theorem|rule\b|target\s+(?:commit|heap|ram)|policy\s*=|backoff\b.*\bfactor|q\s*=|f\s*=|t_[a-z]+\s*=)/i;
-
-const EXAMPLE_RE = /\b(?:for example|for instance|e\.g\.|such as|suppose\b|case in point|tolerates\s+(?:one|two|\d+)|rescued\s+\d+|reclaimed\s+\d+|leaked\b|dropped?\b.*\bbackpressure|causes out-of-memory|3-node|5-node|demo\b|illustration)\b/i;
+const EXAMPLE_RE = /\b(?:for example|for instance|e\.g\.|such as|suppose\b|case in point|tolerates\s+(?:one|two|\d+)|rescued\s+\d+|reclaimed\s+\d+|leaked\b|dropped?\b.*\bbackpressure|causes out-of-memory|3-node|5-node|demo\b|illustration|fallback keeps)\b/i;
 
 function cleanOcrText(raw) {
-  return String(raw ?? '')
-    .normalize('NFC')
-    .replace(/[«¢•]+/g, ' ')
-    .replace(/\|/g, ' | ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return cleanDisplayText(raw).replace(/\|/g, ' | ').replace(/\s+/g, ' ').trim();
 }
 
 function jaccardSet(a, b) {
@@ -34,15 +29,6 @@ function jaccardSet(a, b) {
   let hits = 0;
   for (const x of a) if (b.has(x)) hits += 1;
   return hits / (a.size + b.size - hits);
-}
-
-function looksLikeCodeBlock(text) {
-  const s = String(text ?? '').trim();
-  if (!s) return false;
-  const syntaxCount = (s.match(/[{}();=>[\]]/g) ?? []).length;
-  const hasKeyword = CODE_LINE_RE.test(s);
-  const cmd = /^(?:node|npm|npx|git|ffmpeg)\s+[\w./-]+/i.test(s);
-  return (hasKeyword && syntaxCount >= 2) || syntaxCount >= 5 || cmd;
 }
 
 function hasLikelyOcrNoise(rawText) {
@@ -75,14 +61,10 @@ export function prepareNoteUnits(units, options = {}) {
   for (let i = 0; i < rawUnits.length; i += 1) {
     const cur = rawUnits[i];
     const clean = cleanOcrText(cur.text);
-    if (!clean || contentTokens(clean).length < 2) {
-      if (clean && /[^\s\w]{3,}/.test(clean)) {
-        warnings.push(`Skipped low-signal noisy ${cur.source} segment at ${cur.start}s`);
-      }
-      continue;
-    }
+    if (!clean) continue;
 
-    // Find the last incomplete segment of the same modality so interleaved OCR spans don't block ASR stitching
+    // Find the last segment of the same modality so short trailing completions ("of his friend.")
+    // attach cleanly instead of getting dropped by the 2-content-token filter.
     let prevSame = null;
     for (let k = stitched.length - 1; k >= 0; k -= 1) {
       if (stitched[k].source === cur.source) {
@@ -93,7 +75,7 @@ export function prepareNoteUnits(units, options = {}) {
     if (
       prevSame &&
       cur.source === 'transcript' &&
-      cur.start - prevSame.end <= 2.5 &&
+      cur.start - prevSame.end <= 0.8 &&
       isSentenceIncomplete(prevSame.text)
     ) {
       prevSame.end = Math.max(prevSame.end, cur.end);
@@ -107,6 +89,13 @@ export function prepareNoteUnits(units, options = {}) {
         timestamp: [cur.start, cur.end],
         quote: cur.text,
       });
+      continue;
+    }
+
+    if (contentTokens(clean).length < 2) {
+      if (/[^\s\w]{3,}/.test(clean)) {
+        warnings.push(`Skipped low-signal noisy ${cur.source} segment at ${cur.start}s`);
+      }
       continue;
     }
 
@@ -197,18 +186,37 @@ export function prepareNoteUnits(units, options = {}) {
 }
 
 export function splitAtomicStatements(unit) {
+  if (unit.source === 'ocr') {
+    const typed = splitOcrFrameIntoTypedSegments(unit.rawText ?? unit.text);
+    const out = [];
+    for (const seg of typed) {
+      if (seg.isCode) {
+        out.push({ text: seg.text, cleanText: seg.cleanText, isCode: true, unit });
+        continue;
+      }
+      if (contentTokens(seg.cleanText).length < 2) continue;
+      const hasEntities = extractVerifiableEntities(seg.cleanText).length > 0;
+      if (GREETING_FILLER_RE.test(seg.cleanText) && !hasEntities && typed.length > 1) {
+        continue;
+      }
+      out.push({
+        text: seg.cleanText,
+        cleanText: seg.cleanText,
+        isCode: false,
+        unit,
+      });
+    }
+    return out;
+  }
+
   if (unit.isCode) {
     return [{ text: unit.rawText.trim(), cleanText: unit.text, isCode: true, unit }];
   }
 
-  // OCR frames separated by '|' or newlines often represent distinct slide/board bullets or headers
-  const isOcrStructured = unit.source === 'ocr' && (unit.rawText.includes('\n') || unit.rawText.includes('|'));
-  const rawSegments = isOcrStructured
-    ? unit.rawText.split(/\n+|\s+\|\s+/g).map((s) => cleanOcrText(s)).filter(Boolean)
-    : cleanOcrText(unit.text)
-      .split(/(?<=[.!?])\s+(?=[A-Z0-9"'(])/g)
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const rawSegments = cleanOcrText(unit.text)
+    .split(/(?<=[.!?])\s+(?=[A-Z0-9"'(])/g)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const out = [];
   for (const seg of rawSegments) {
@@ -305,11 +313,15 @@ export function segmentIntoTopics(preparedUnits, durationSec = 0) {
 export function deriveGroundedHeading(group) {
   // 1. Prefer grounded OCR slide/board title if concise and non-code
   for (const u of group.units) {
-    if (u.source !== 'ocr' || u.isCode) continue;
-    const firstPart = u.rawText.split(/\n+|\s+\|\s+/)[0].replace(/[«¢•]+/g, ' ').replace(/\s+/g, ' ').trim();
-    const wc = tokens(firstPart).length;
-    if (wc >= 2 && wc <= 10 && !looksLikeCodeBlock(firstPart)) {
-      return firstPart.replace(/[:\-|]+$/, '').trim();
+    if (u.source !== 'ocr') continue;
+    const typed = splitOcrFrameIntoTypedSegments(u.rawText ?? u.text);
+    const proseFirst = typed.find((seg) => !seg.isCode)?.cleanText ?? '';
+    if (proseFirst) {
+      const firstLine = proseFirst.split(/(?<=[.!?])\s+|\s+\|\s+/)[0].replace(/[:\-|]+$/, '').trim();
+      const wc = tokens(firstLine).length;
+      if (wc >= 2 && wc <= 12 && !looksLikeCodeBlock(firstLine)) {
+        return firstLine;
+      }
     }
   }
 
@@ -465,10 +477,17 @@ export function generateStructuredNotes(timelineInput, options = {}) {
         continue;
       }
 
+      // Avoid echoing the topic heading itself verbatim as the first Key Point
+      const normStmt = st.cleanText.toLowerCase().replace(/[:\-|]+$/, '').trim();
+      const normHead = heading.toLowerCase().replace(/[:\-|]+$/, '').trim();
+      if (!st.isCode && normStmt === normHead && allStmts.length > 1) {
+        continue;
+      }
+
       const stTokSet = new Set(contentTokens(st.cleanText));
       // Global non-code redundancy filter (skip near-identical restatements across or within topics)
       if (!st.isCode && stTokSet.size > 0) {
-        const isRedundant = globalSeenTokenSets.some((prevSet) => jaccardSet(stTokSet, prevSet) >= 0.68);
+        const isRedundant = globalSeenTokenSets.some((prevSet) => jaccardSet(stTokSet, prevSet) >= 0.62);
         if (isRedundant) continue;
         globalSeenTokenSets.push(stTokSet);
       }

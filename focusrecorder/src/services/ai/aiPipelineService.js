@@ -1,5 +1,9 @@
 import { aiScheduler } from "./aiScheduler.js";
-import { analyzeAudioActivity, sanitizeTranscriptionResult } from "./asrGuards.js";
+import {
+  analyzeAudioActivity,
+  sanitizeTranscriptionResult,
+  splitPcmIntoSpeechSegments,
+} from "./asrGuards.js";
 import { runSameOriginOcr } from "./ocrRunner.js";
 import { summarizeExtractive } from "./extractiveSummarizer.js";
 import { generateStructuredNotes } from "./notesEngine.js";
@@ -66,8 +70,12 @@ async function decodeBlobAudioTo16k(blob, signal) {
   };
 }
 
-function runAsrInWorker(pcm, options) {
+function runAsrInWorker(pcmOrSegments, options) {
   const { origin, modelId, numThreads, signal, registerCleanup, onProgress } = options;
+  const isSegmented = Array.isArray(pcmOrSegments);
+  const transferables = isSegmented
+    ? pcmOrSegments.map((s) => s.pcm.buffer)
+    : [pcmOrSegments.buffer];
 
   if (signal?.aborted) {
     return Promise.reject(new Error("Transcription cancelled"));
@@ -125,16 +133,16 @@ function runAsrInWorker(pcm, options) {
         id: jobId,
         type: "transcribe",
         payload: {
-          pcm,
+          ...(isSegmented ? { segments: pcmOrSegments } : { pcm: pcmOrSegments }),
           origin,
           modelId,
           dtype: "q8",
           numThreads,
-          chunkLengthS: 30,
-          strideLengthS: 5,
+          chunkLengthS: 28,
+          strideLengthS: 4,
         },
       },
-      [pcm.buffer]
+      transferables
     );
   });
 }
@@ -197,19 +205,24 @@ export async function generateAiNotesForRecording({
             };
           }
 
-          const workerRes = await runAsrInWorker(decoded.pcm, {
-            origin,
-            modelId,
-            numThreads,
-            signal: stageSignal,
-            registerCleanup,
-            onProgress: reportStageProgress,
-          });
+          const speechSegments = splitPcmIntoSpeechSegments(decoded.pcm, 16000, activity);
+          const workerRes = await runAsrInWorker(
+            speechSegments.length > 0 ? speechSegments : decoded.pcm.slice(),
+            {
+              origin,
+              modelId,
+              numThreads,
+              signal: stageSignal,
+              registerCleanup,
+              onProgress: reportStageProgress,
+            }
+          );
 
           const sanitized = sanitizeTranscriptionResult(
             workerRes.rawResult,
             decoded.durationSec,
-            activity
+            activity,
+            { pcm: decoded.pcm, sampleRate: 16000 }
           );
           return {
             ...sanitized,
@@ -282,6 +295,7 @@ export async function generateAiNotesForRecording({
             asr: {
               text: asr.text ?? "",
               chunks: asr.chunks ?? [],
+              guardStats: asr.guardStats ?? null,
               noAudio: Boolean(asr.noAudio),
               silent: Boolean(asr.silent),
               loadMs: asr.loadMs ?? 0,

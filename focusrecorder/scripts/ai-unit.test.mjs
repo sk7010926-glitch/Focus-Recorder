@@ -8,7 +8,14 @@ import {
   mapMultimodalItemsToEditedTimeline,
 } from "../src/services/ai/timelineMapper.js";
 import { AiWorkloadScheduler } from "../src/services/ai/aiScheduler.js";
-import { sanitizeTranscriptionResult, analyzeAudioActivity } from "../src/services/ai/asrGuards.js";
+import {
+  sanitizeTranscriptionResult,
+  analyzeAudioActivity,
+  splitPcmIntoSpeechSegments,
+} from "../src/services/ai/asrGuards.js";
+import { cleanRecognizedOcrText } from "../src/services/ai/ocrPipeline.js";
+import { summarizeExtractive } from "../src/services/ai/extractiveSummarizer.js";
+import { generateStructuredNotes } from "../src/services/ai/notesEngine.js";
 
 // 1. Cut-seam & split-gap timeline mapping verification
 const clips = [
@@ -115,4 +122,86 @@ assert.equal(preemptOut.ok, false);
 assert.equal(preemptOut.status, "cancelled");
 scheduler.setBusy("export", false);
 
-console.log("Phase 6B production unit tests (timelineMapper, asrGuards, aiScheduler): ALL PASSED");
+// 4. Expanded ASR guards: cross-chunk overlap, repeated phrase loops, & silence/noise hallucinations
+const quietTail = new Float32Array(16000 * 6);
+for (let i = 0; i < 16000 * 3; i += 1) {
+  quietTail[i] = 0.05 * Math.sin((2 * Math.PI * 220 * i) / 16000);
+}
+for (let i = 16000 * 3; i < 16000 * 4.5; i += 1) {
+  quietTail[i] = 0.008 * Math.sin((2 * Math.PI * 120 * i) / 16000);
+}
+for (let i = 16000 * 4.5; i < quietTail.length; i += 1) {
+  quietTail[i] = 0.001 * Math.sin((2 * Math.PI * 60 * i) / 16000);
+}
+const actMixed = analyzeAudioActivity(quietTail, 16000);
+const speechSegs = splitPcmIntoSpeechSegments(quietTail, 16000, actMixed);
+assert.ok(speechSegs.length === 1 && speechSegs[0].endSec < 4.9, "Trailing faint noise trimmed cleanly");
+
+const dedupedRes = sanitizeTranscriptionResult(
+  {
+    chunks: [
+      { timestamp: [0, 2.0], text: "Welcome to FocusRecorder today." },
+      { timestamp: [2.0, 2.8], text: "to FocusRecorder today." },
+      { timestamp: [2.8, 3.6], text: "FocusRecorder today. We verify saves. We verify saves." },
+      { timestamp: [3.7, 4.4], text: "Thank you for watching." },
+      { timestamp: [4.8, 5.9], text: "Phantom words on dead silence." },
+    ],
+  },
+  6,
+  actMixed,
+  { pcm: quietTail, sampleRate: 16000 }
+);
+assert.equal(dedupedRes.guardStats.filteredRepeatedChunks, 1);
+assert.equal(dedupedRes.guardStats.dedupedOverlaps, 2);
+assert.equal(dedupedRes.guardStats.collapsedLoops, 1);
+assert.equal(dedupedRes.guardStats.filteredHallucinations, 1);
+assert.equal(dedupedRes.guardStats.filteredSilentWindow, 1);
+assert.equal(dedupedRes.text, "Welcome to FocusRecorder today. We verify saves.");
+
+// 5. OCR noise cleaning & accurate code vs prose classification
+const cleanedOcr = cleanRecognizedOcrText({
+  lines: [
+    { confidence: 94, text: "File Edit Selection View FocusRecorder - Visual Studio Code" },
+    { confidence: 96, text: "Recording Save Pipeline Fix" },
+    { confidence: 91, text: "if (!Number.isFinite(origSec) || origSec < ©) return null;" },
+    { confidence: 90, text: "let editedOffset = ©;" },
+    { confidence: 21, text: "Cman aacol18 UTES preter" },
+    { confidence: 88, text: "© 2026 FocusRecorder" },
+  ],
+});
+assert.equal(cleanedOcr.includes("File Edit Selection View"), false);
+assert.equal(cleanedOcr.includes("UTES preter"), false);
+assert.equal(cleanedOcr.includes("origSec < 0"), true);
+assert.equal(cleanedOcr.includes("editedOffset = 0;"), true);
+assert.equal(cleanedOcr.includes("© 2026 FocusRecorder"), true);
+
+const timelineMixed = {
+  durationSec: 40,
+  transcriptChunks: [
+    { timestamp: [0, 8], text: "We persist the WebM recording to IndexedDB before converting." },
+  ],
+  ocrSegments: [
+    {
+      timestamp: [0, 20],
+      text: cleanedOcr,
+      rawText: cleanedOcr,
+    },
+    {
+      timestamp: [20, 40],
+      rawText: [
+        "Architecture Notes: Timeout Guardrails",
+        "« Step (1): Persist raw WebM into IndexedDB before FFmpeg loads.",
+        "« Note that (for real 1080p streams) >= 95% accuracy is required.",
+      ].join("\n"),
+      text: "Architecture Notes: Timeout Guardrails Step (1): Persist raw WebM into IndexedDB before FFmpeg loads. Note that (for real 1080p streams) >= 95% accuracy is required.",
+    },
+  ],
+};
+const sumRes = summarizeExtractive(timelineMixed, { domain: "auto" });
+assert.equal(sumRes.overview.includes("return null"), false, "Overview must lead with natural prose when prose exists");
+const notesRes = generateStructuredNotes(timelineMixed, { domain: "auto" });
+const totalCodeBlocks = notesRes.topics.reduce((acc, t) => acc + t.codeSnippets.length, 0);
+assert.equal(totalCodeBlocks, 1, "Only the real JS snippet (not the prose slide with parens) should classify as code");
+assert.equal(notesRes.topics[0].codeSnippets[0].code.includes("origSec < 0"), true);
+
+console.log("Phase 6B production unit tests (timelineMapper, asrGuards, aiScheduler, ocrPipeline, notes): ALL PASSED");

@@ -485,7 +485,12 @@ export default function AiNotesPanel({
                           <span className="ai-group-label">Definitions</span>
                           <ul className="ai-bullets">
                             {sec.definitions.map((d, i) => (
-                              <li key={i}>{d.text || d}</li>
+                              <li key={i}>
+                                {typeof d === "object" && d?.start != null && (
+                                  <TimestampChip item={d} clips={clips} onSeekTimestamp={onSeekTimestamp} />
+                                )}{" "}
+                                {d.text || d}
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -496,7 +501,12 @@ export default function AiNotesPanel({
                           <span className="ai-group-label">Key Points</span>
                           <ul className="ai-bullets">
                             {sec.keyPoints.map((k, i) => (
-                              <li key={i}>{k.text || k}</li>
+                              <li key={i}>
+                                {typeof k === "object" && k?.start != null && (
+                                  <TimestampChip item={k} clips={clips} onSeekTimestamp={onSeekTimestamp} />
+                                )}{" "}
+                                {k.text || k}
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -507,7 +517,12 @@ export default function AiNotesPanel({
                           <span className="ai-group-label">Examples</span>
                           <ul className="ai-bullets">
                             {sec.examples.map((ex, i) => (
-                              <li key={i}>{ex.text || ex}</li>
+                              <li key={i}>
+                                {typeof ex === "object" && ex?.start != null && (
+                                  <TimestampChip item={ex} clips={clips} onSeekTimestamp={onSeekTimestamp} />
+                                )}{" "}
+                                {ex.text || ex}
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -599,7 +614,7 @@ export default function AiNotesPanel({
                         <TimestampChip item={seg} clips={clips} onSeekTimestamp={onSeekTimestamp} />
                         {seg.isDarkTheme && <span className="ai-badge">Dark UI</span>}
                       </div>
-                      <p className="ai-card-text">{seg.text}</p>
+                      <p className="ai-card-text" style={{ whiteSpace: "pre-line" }}>{seg.rawText || seg.text}</p>
                     </div>
                   ))
                 )}

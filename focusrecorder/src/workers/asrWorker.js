@@ -8,12 +8,13 @@ self.addEventListener("message", async (ev) => {
   try {
     const {
       pcm,
+      segments,
       origin,
       modelId = "Xenova/whisper-tiny",
       dtype = "q8",
       numThreads = 1,
-      chunkLengthS = 30,
-      strideLengthS = 5,
+      chunkLengthS = 28,
+      strideLengthS = 4,
     } = payload;
 
     const key = `${modelId}:${dtype}:${numThreads}`;
@@ -46,14 +47,50 @@ self.addEventListener("message", async (ev) => {
     }
 
     const inferStart = performance.now();
-    self.postMessage({ id, type: "progress", detail: "Transcribing English speech locally" });
-    const rawResult = await cachedPipeline(pcm, {
-      task: "transcribe",
-      language: "english",
-      return_timestamps: true,
-      chunk_length_s: chunkLengthS,
-      stride_length_s: strideLengthS,
-    });
+    let rawResult;
+    if (Array.isArray(segments) && segments.length > 0) {
+      const mergedChunks = [];
+      const textParts = [];
+      for (let idx = 0; idx < segments.length; idx += 1) {
+        const seg = segments[idx];
+        self.postMessage({
+          id,
+          type: "progress",
+          detail: `Transcribing English speech (${idx + 1}/${segments.length})`,
+        });
+        const segResult = await cachedPipeline(seg.pcm, {
+          task: "transcribe",
+          language: "english",
+          return_timestamps: true,
+          chunk_length_s: chunkLengthS,
+          stride_length_s: strideLengthS,
+        });
+        const segText = String(segResult?.text ?? "").trim();
+        if (segText) textParts.push(segText);
+        const segChunks = Array.isArray(segResult?.chunks) && segResult.chunks.length > 0
+          ? segResult.chunks
+          : (segText ? [{ timestamp: [0, seg.endSec - seg.startSec], text: segText }] : []);
+        for (const ch of segChunks) {
+          const [relStart, relEnd] = Array.isArray(ch?.timestamp) ? ch.timestamp : [0, null];
+          const absStart = Math.max(seg.startSec, Math.min(seg.endSec, seg.startSec + (Number.isFinite(relStart) ? relStart : 0)));
+          const absEnd = Math.max(absStart, Math.min(seg.endSec, Number.isFinite(relEnd) ? seg.startSec + relEnd : seg.endSec));
+          mergedChunks.push({
+            timestamp: [+absStart.toFixed(3), +absEnd.toFixed(3)],
+            text: ch?.text ?? "",
+          });
+        }
+      }
+      rawResult = { text: textParts.join(" ").trim(), chunks: mergedChunks };
+    } else {
+      self.postMessage({ id, type: "progress", detail: "Transcribing English speech locally" });
+      rawResult = await cachedPipeline(pcm, {
+        task: "transcribe",
+        language: "english",
+        return_timestamps: true,
+        chunk_length_s: chunkLengthS,
+        stride_length_s: strideLengthS,
+      });
+    }
     const inferMs = performance.now() - inferStart;
 
     self.postMessage({

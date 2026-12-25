@@ -3,6 +3,7 @@ import {
   compareFrameSignatures,
   preprocessFrameCanvas,
   buildOcrSegments,
+  cleanRecognizedOcrText,
 } from "./ocrPipeline.js";
 
 let tesseractLoadPromise = null;
@@ -256,7 +257,7 @@ export async function runSameOriginOcr(blob, options = {}) {
         const tOcr = performance.now();
         const result = await worker.recognize(workCanvas);
         const ocrMs = performance.now() - tOcr;
-        const text = String(result?.data?.text ?? "").trim();
+        const text = cleanRecognizedOcrText(result?.data ?? result?.data?.text ?? "");
         const confidence = Number.isFinite(result?.data?.confidence) ? result.data.confidence : null;
         ocrExecutedFrames += 1;
         prevSig = sig;

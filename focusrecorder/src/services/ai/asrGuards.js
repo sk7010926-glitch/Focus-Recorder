@@ -1,6 +1,19 @@
 const NON_SPEECH_MARKER_RE =
   /\[(?:BLANK_AUDIO|SILENCE|MUSIC|APPLAUSE|LAUGHTER|NOISE|INAUDIBLE)\]|\((?:music|silence|applause|laughter|no audio)\)/giu;
 
+const PHANTOM_HALLUCINATION_RE =
+  /^(?:thank you(?: very much| so much)?|thank(?:s| you) for (?:watching|listening|joining)|please subscribe|subscribe(?: to .*)?|like and subscribe|see you (?:next time|soon)|bye(?:\s+bye)?|you|hmm+|uh+|um+|mbc|amara\.?org|subtitles by.*|captions by.*)[.!?,…\s]*$/i;
+
+function normalizeMatchWords(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
 export function analyzeAudioActivity(
   pcm,
   sampleRate = 16000,
@@ -12,6 +25,7 @@ export function analyzeAudioActivity(
       durationSeconds: 0,
       rms: 0,
       peak: 0,
+      noiseFloorRms: 0,
       activeFrames: 0,
       totalFrames: 0,
       frameActivity: [],
@@ -19,6 +33,7 @@ export function analyzeAudioActivity(
   }
   const frameSamples = Math.max(1, Math.floor((sampleRate * frameMs) / 1000));
   const frameActivity = [];
+  const frameRmsValues = [];
   let sumSqAll = 0;
   let globalPeak = 0;
   let activeFrames = 0;
@@ -36,6 +51,7 @@ export function analyzeAudioActivity(
     sumSqAll += sumSq;
     if (framePeak > globalPeak) globalPeak = framePeak;
     const frameRms = Math.sqrt(sumSq / (end - i));
+    frameRmsValues.push(frameRms);
     const active = frameRms >= rmsThreshold || framePeak >= peakThreshold;
     if (active) activeFrames++;
     frameActivity.push({
@@ -47,55 +63,241 @@ export function analyzeAudioActivity(
     });
   }
 
+  const sortedRms = [...frameRmsValues].sort((a, b) => a - b);
+  const p15 = sortedRms.length > 0 ? sortedRms[Math.floor(sortedRms.length * 0.15)] : 0;
   const rms = Math.sqrt(sumSqAll / pcm.length);
   return {
     isSilent: activeFrames === 0 || (rms < rmsThreshold && globalPeak < peakThreshold),
     durationSeconds: pcm.length / sampleRate,
     rms,
     peak: globalPeak,
+    noiseFloorRms: p15,
     activeFrames,
     totalFrames: frameActivity.length,
     frameActivity,
   };
 }
 
+export function computeIntervalAudioStats(pcm, sampleRate, startSec, endSec) {
+  if (!pcm || pcm.length === 0) return { rms: 0, peak: 0 };
+  const sIdx = Math.max(0, Math.floor(startSec * sampleRate));
+  const eIdx = Math.min(pcm.length, Math.ceil(endSec * sampleRate));
+  if (eIdx <= sIdx) return { rms: 0, peak: 0 };
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = sIdx; i < eIdx; i++) {
+    const v = pcm[i];
+    const av = v < 0 ? -v : v;
+    sumSq += v * v;
+    if (av > peak) peak = av;
+  }
+  return { rms: Math.sqrt(sumSq / (eIdx - sIdx)), peak };
+}
+
+/**
+ * Partition PCM audio into natural speech islands split at silence pauses so Whisper
+ * avoids arbitrary 30s mid-word cuts, overlap stutters, and dead-silence hallucinations.
+ */
+export function splitPcmIntoSpeechSegments(
+  pcm,
+  sampleRate = 16000,
+  activity = null,
+  { minSilenceMs = 1100, padMs = 300, maxSegmentSec = 29 } = {}
+) {
+  if (!pcm || pcm.length === 0) return [];
+  const act = activity ?? analyzeAudioActivity(pcm, sampleRate);
+  if (act.isSilent || !act.frameActivity.length) return [];
+
+  const frameSec = act.frameActivity[0].end - act.frameActivity[0].start || 0.1;
+  const silenceFramesGap = Math.max(1, Math.round(minSilenceMs / 1000 / frameSec));
+  const padSec = padMs / 1000;
+  const dynamicGate = Math.max(0.0022, Math.min(0.006, (act.noiseFloorRms || 0) * 2.2));
+  const peakGate = Math.max(0.012, dynamicGate * 4);
+
+  const isFrameSpeech = act.frameActivity.map(
+    (f) => f.rms >= dynamicGate || f.peak >= peakGate
+  );
+
+  // Only split on sustained pauses >= minSilenceMs so natural phrase boundaries stay together in Whisper context
+  const islands = [];
+  let curStartIdx = -1;
+  let lastSpeechIdx = -1;
+  for (let i = 0; i < isFrameSpeech.length; i++) {
+    if (isFrameSpeech[i]) {
+      if (curStartIdx < 0) curStartIdx = i;
+      lastSpeechIdx = i;
+    } else if (curStartIdx >= 0 && i - lastSpeechIdx >= silenceFramesGap) {
+      islands.push({
+        startSec: act.frameActivity[curStartIdx].start,
+        endSec: act.frameActivity[lastSpeechIdx].end,
+      });
+      curStartIdx = -1;
+      lastSpeechIdx = -1;
+    }
+  }
+  if (curStartIdx >= 0) {
+    islands.push({
+      startSec: act.frameActivity[curStartIdx].start,
+      endSec: act.frameActivity[lastSpeechIdx].end,
+    });
+  }
+
+  if (islands.length === 0) {
+    return [{
+      startSec: 0,
+      endSec: act.durationSeconds,
+      pcm: pcm.slice(),
+    }];
+  }
+
+  // Pad safely without overlapping adjacent islands; for > maxSegmentSec, split at cleanest sentence pause valley
+  const splitSlices = [];
+  for (let i = 0; i < islands.length; i++) {
+    const prevEnd = i > 0 ? Math.min(act.durationSeconds, islands[i - 1].endSec + padSec) : 0;
+    const nextStart = i + 1 < islands.length ? Math.max(0, islands[i + 1].startSec - padSec) : act.durationSeconds;
+    const s = Math.max(prevEnd, islands[i].startSec - padSec);
+    const e = Math.min(nextStart, islands[i].endSec + padSec);
+
+    let cursor = s;
+    while (e - cursor > maxSegmentSec) {
+      // Search [14s .. 27s] from cursor for a sustained quiet valley so we never cut mid-word
+      const searchStart = cursor + Math.max(12, maxSegmentSec * 0.45);
+      const searchEnd = Math.min(e - 2.0, cursor + maxSegmentSec - 1.5);
+      let bestSplit = cursor + (maxSegmentSec - 2);
+      let bestValleyEnergy = Infinity;
+      for (let idx = 1; idx < act.frameActivity.length - 1; idx++) {
+        const f = act.frameActivity[idx];
+        const mid = (f.start + f.end) * 0.5;
+        if (mid >= searchStart && mid <= searchEnd) {
+          // 3-frame smoothed energy prefers true sentence pauses (>= 200ms) over single quiet consonant frames
+          const smoothed =
+            (act.frameActivity[idx - 1].rms + f.rms + act.frameActivity[idx + 1].rms) / 3;
+          if (smoothed < bestValleyEnergy) {
+            bestValleyEnergy = smoothed;
+            bestSplit = mid;
+          }
+        }
+      }
+      if (bestSplit - cursor >= 2.0) {
+        splitSlices.push({ startSec: cursor, endSec: bestSplit });
+        cursor = bestSplit;
+      } else {
+        break;
+      }
+    }
+    if (e - cursor >= 0.25) {
+      splitSlices.push({ startSec: cursor, endSec: e });
+    }
+  }
+
+  return splitSlices
+    .map((sl) => {
+      const sSample = Math.max(0, Math.floor(sl.startSec * sampleRate));
+      const eSample = Math.min(pcm.length, Math.ceil(sl.endSec * sampleRate));
+      if (eSample - sSample < sampleRate * 0.2) return null;
+      return {
+        startSec: Number((sSample / sampleRate).toFixed(3)),
+        endSec: Number((eSample / sampleRate).toFixed(3)),
+        pcm: pcm.slice(sSample, eSample),
+      };
+    })
+    .filter(Boolean);
+}
+
 export function windowHasSpeech(activity, startSec, endSec) {
   if (!activity?.frameActivity?.length) return true;
   const s = Math.max(0, startSec - 0.15);
   const e = Math.min(activity.durationSeconds, endSec + 0.15);
+  const dynamicGate = Math.max(0.0022, Math.min(0.006, (activity.noiseFloorRms || 0) * 2.0));
   for (const f of activity.frameActivity) {
-    if (f.end > s && f.start < e && f.active) return true;
+    if (f.end > s && f.start < e && (f.rms >= dynamicGate || f.peak >= 0.012)) return true;
   }
   return false;
 }
 
-export function collapseRepetitionHallucination(text, minRepeats = 5) {
-  const words = (text || "").trim().split(/\s+/).filter(Boolean);
-  if (words.length < minRepeats) return { text: (text || "").trim(), collapsed: false };
+export function collapseRepetitionHallucination(text, minRepeats = null) {
+  let words = (text || "").trim().split(/\s+/).filter(Boolean);
+  if (words.length < 3) return { text: (text || "").trim(), collapsed: false };
 
-  for (let n = 1; n <= 4; n++) {
-    for (let i = 0; i <= words.length - n * minRepeats; i++) {
-      const phrase = words.slice(i, i + n).join(" ").toLowerCase();
-      let count = 1;
-      while (i + (count + 1) * n <= words.length) {
-        const next = words.slice(i + count * n, i + (count + 1) * n).join(" ").toLowerCase();
-        if (next !== phrase) break;
-        count++;
-      }
-      if (count >= minRepeats) {
-        const kept = [...words.slice(0, i + n), ...words.slice(i + count * n)];
-        return { text: kept.join(" ").trim(), collapsed: true, repeatedPhrase: phrase, repeatCount: count };
+  let collapsed = false;
+  let repeatedPhrase = null;
+  let repeatCount = 0;
+
+  for (let pass = 0; pass < 4; pass++) {
+    let changedThisPass = false;
+    for (let n = 1; n <= 10 && !changedThisPass; n++) {
+      const reqRepeats = minRepeats ?? (n === 1 ? 4 : n <= 3 ? 3 : 2);
+      if (words.length < n * 2) continue;
+      for (let i = 0; i <= words.length - n * 2; i++) {
+        const firstSlice = words.slice(i, i + n);
+        const endsSentence = /[.!?]$/.test(firstSlice[n - 1]);
+        const effectiveReq = minRepeats ?? ((n >= 2 && endsSentence) || n >= 4 ? 2 : reqRepeats);
+        if (i + n * effectiveReq > words.length) continue;
+        const phrase = firstSlice
+          .map((w) => w.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""))
+          .join(" ");
+        if (!phrase) continue;
+        let count = 1;
+        while (i + (count + 1) * n <= words.length) {
+          const next = words
+            .slice(i + count * n, i + (count + 1) * n)
+            .map((w) => w.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""))
+            .join(" ");
+          if (next !== phrase) break;
+          count++;
+        }
+        if (count >= effectiveReq) {
+          words = [...words.slice(0, i + n), ...words.slice(i + count * n)];
+          collapsed = true;
+          changedThisPass = true;
+          repeatedPhrase = repeatedPhrase ?? phrase;
+          repeatCount = Math.max(repeatCount, count);
+          break;
+        }
       }
     }
+    if (!changedThisPass) break;
   }
-  return { text: words.join(" ").trim(), collapsed: false };
+
+  return collapsed
+    ? { text: words.join(" ").trim(), collapsed: true, repeatedPhrase, repeatCount }
+    : { text: words.join(" ").trim(), collapsed: false };
 }
 
-export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity = null) {
+function trimCrossChunkWordOverlap(prevText, curText) {
+  const curRaw = curText.trim().split(/\s+/).filter(Boolean);
+  const prevNorm = normalizeMatchWords(prevText);
+  const curNorm = normalizeMatchWords(curText);
+  if (prevNorm.length < 2 || curNorm.length < 2) return { text: curText, trimmed: false };
+
+  const maxK = Math.min(10, prevNorm.length, curNorm.length);
+  for (let k = maxK; k >= 2; k--) {
+    let matches = true;
+    for (let j = 0; j < k; j++) {
+      if (prevNorm[prevNorm.length - k + j] !== curNorm[j]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      if (k >= curRaw.length) {
+        return { text: "", trimmed: true };
+      }
+      return { text: curRaw.slice(k).join(" ").trim(), trimmed: true };
+    }
+  }
+  return { text: curText, trimmed: false };
+}
+
+export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity = null, options = {}) {
+  const { pcm = null, sampleRate = 16000 } = options;
   const rawChunks = Array.isArray(rawResult?.chunks) ? rawResult.chunks : [];
   const cleanChunks = [];
   let filteredNonSpeech = 0;
   let filteredSilentWindow = 0;
+  let filteredHallucinations = 0;
+  let filteredRepeatedChunks = 0;
+  let dedupedOverlaps = 0;
   let collapsedLoops = 0;
   let repairedTimestamps = 0;
   let prevEnd = 0;
@@ -138,6 +340,36 @@ export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity
       continue;
     }
 
+    const wordCount = normalizeMatchWords(text).length;
+    if (PHANTOM_HALLUCINATION_RE.test(text) && wordCount <= 6) {
+      const stats = pcm ? computeIntervalAudioStats(pcm, sampleRate, clampedStart, clampedEnd) : null;
+      if ((stats && stats.rms < 0.012 && stats.peak < 0.08) || clampedStart >= Math.max(0, durationSeconds - 2.5)) {
+        filteredHallucinations++;
+        continue;
+      }
+    }
+
+    // Deduplicate chunk-seam overlaps and immediate short stutters
+    const prevChunk = cleanChunks[cleanChunks.length - 1];
+    const prevChunkEnd = prevChunk?.timestamp?.[1];
+    if (prevChunk && Number.isFinite(prevChunkEnd) && clampedStart - prevChunkEnd <= 1.5) {
+      const prevNorm = normalizeMatchWords(prevChunk.text);
+      const curNorm = normalizeMatchWords(text);
+    if (curNorm.length > 0 && curNorm.length <= 12 && prevNorm.join(" ") === curNorm.join(" ")) {
+      filteredRepeatedChunks++;
+      continue;
+    }
+      const overlap = trimCrossChunkWordOverlap(prevChunk.text, text);
+      if (overlap.trimmed) {
+        dedupedOverlaps++;
+        text = overlap.text;
+        if (!text) {
+          filteredRepeatedChunks++;
+          continue;
+        }
+      }
+    }
+
     cleanChunks.push({ timestamp: [+clampedStart.toFixed(3), +clampedEnd.toFixed(3)], text });
     prevEnd = clampedEnd;
   }
@@ -160,6 +392,9 @@ export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity
     guardStats: {
       filteredNonSpeech,
       filteredSilentWindow,
+      filteredHallucinations,
+      filteredRepeatedChunks,
+      dedupedOverlaps,
       collapsedLoops,
       repairedTimestamps,
     },
