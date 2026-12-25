@@ -4,6 +4,15 @@ import fixWebmDuration from "fix-webm-duration";
 import { getRecording } from "../services/db";
 import { exportVideo } from "../services/videoExport";
 import { convertToMp4 } from "../utils/mp4Converter";
+import { aiScheduler } from "../services/ai/aiScheduler";
+import {
+  normalizeActiveSegments,
+  getEditedDuration as calcEditedDuration,
+  originalTimeToEditedTime as mapOriginalToEditedTime,
+  editedTimeToOriginalTime as mapEditedToOriginalTime,
+  findActiveSegmentAtEditedTime as locateActiveSegmentAtEditedTime,
+} from "../services/ai/timelineMapper";
+import AiNotesPanel from "../components/AiNotesPanel";
 import "./Editor.css";
 
 const DEFAULT_COLOR_SETTINGS = {
@@ -33,14 +42,14 @@ function Editor() {
   const [clips, setClips] = useState([]);
   const [playbackSpeed, setPlaybackSpeed] = useState("1x");
 
-  // Color Panel toggle
+  // Color Panel & Right Drawer Mode toggle
   const [showColorPanel, setShowColorPanel] = useState(false);
+  const [rightPanelTab, setRightPanelTab] = useState("properties"); // "properties" | "ai"
 
   // Export State (Stage 5)
   const [exportResolution, setExportResolution] = useState("1080");
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
-  const [mp4ConvertProgress, setMp4ConvertProgress] = useState(0);
   const [exportError, setExportError] = useState(null);
   const [exportSuccess, setExportSuccess] = useState(null); // filename string on success
   const exportCancelRef = useRef({ cancelled: false });
@@ -60,57 +69,24 @@ function Editor() {
   const seekRetryCountRef = useRef(0);
 
   const getActiveSegments = useCallback(() => {
-    return [...clips].sort((a, b) => a.startTime - b.startTime);
+    return normalizeActiveSegments(clips);
   }, [clips]);
 
   const getEditedDuration = useCallback(() => {
-    return getActiveSegments().reduce((acc, c) => acc + (c.endTime - c.startTime), 0);
-  }, [getActiveSegments]);
+    return calcEditedDuration(clips);
+  }, [clips]);
 
   const originalTimeToEditedTime = useCallback((origTime) => {
-    const active = getActiveSegments();
-    if (active.length === 0) return origTime;
-    let edited = 0;
-    for (const c of active) {
-      if (origTime >= c.startTime && origTime <= c.endTime) {
-        return edited + (origTime - c.startTime);
-      }
-      if (origTime > c.endTime) {
-        edited += (c.endTime - c.startTime);
-      } else {
-        return edited;
-      }
-    }
-    return edited;
-  }, [getActiveSegments]);
+    return mapOriginalToEditedTime(origTime, clips, { seamBias: "next" });
+  }, [clips]);
 
   const editedTimeToOriginalTime = useCallback((editedTime) => {
-    const active = getActiveSegments();
-    if (active.length === 0) return editedTime;
-    let currentEdited = 0;
-    for (const c of active) {
-      const dur = c.endTime - c.startTime;
-      if (editedTime >= currentEdited && editedTime <= currentEdited + dur) {
-        return c.startTime + (editedTime - currentEdited);
-      }
-      currentEdited += dur;
-    }
-    if (active.length > 0) return active[active.length - 1].endTime;
-    return editedTime;
-  }, [getActiveSegments]);
+    return mapEditedToOriginalTime(editedTime, clips, { seamBias: "next" });
+  }, [clips]);
 
   const findActiveSegmentAtEditedTime = useCallback((editedTime) => {
-    const active = getActiveSegments();
-    let currentEdited = 0;
-    for (const c of active) {
-      const dur = c.endTime - c.startTime;
-      if (editedTime >= currentEdited && editedTime <= currentEdited + dur) {
-        return c;
-      }
-      currentEdited += dur;
-    }
-    return null;
-  }, [getActiveSegments]);
+    return locateActiveSegmentAtEditedTime(editedTime, clips, { seamBias: "next" });
+  }, [clips]);
 
   // Derivations for active clip and video preview filter
   const selectedClip = clips.find((c) => c.id === selectedSegmentId);
@@ -803,7 +779,6 @@ function Editor() {
     if (!track || !duration) return;
 
     const rect = track.getBoundingClientRect();
-    const vid = videoRef.current;
 
     const initialClientX = e.clientX;
     const initialStartTime = clip.startTime;
@@ -900,7 +875,7 @@ function Editor() {
         <p>{recording ? `Editing: ${recording.title}` : "Trim, annotate and export your recordings."}</p>
       </div>
 
-      <div className="editor-layout">
+      <div className={`editor-layout ${rightPanelTab === "ai" ? "ai-panel-open" : ""}`}>
         {/* ── Left: Preview + tools ── */}
         <div className="editor-main">
 
@@ -1164,8 +1139,41 @@ function Editor() {
           </div>
         </div>
 
-        {/* ── Right: Properties panel ── */}
+        {/* ── Right: Properties / AI Notes panel ── */}
         <div className="editor-panel">
+          <div className="editor-panel-tabs" role="tablist" aria-label="Editor inspector panels">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightPanelTab === "properties"}
+              className={`editor-panel-tab ${rightPanelTab === "properties" ? "active" : ""}`}
+              onClick={() => setRightPanelTab("properties")}
+            >
+              Properties &amp; Export
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightPanelTab === "ai"}
+              className={`editor-panel-tab ${rightPanelTab === "ai" ? "active" : ""}`}
+              onClick={() => setRightPanelTab("ai")}
+            >
+              ✨ AI Notes
+            </button>
+          </div>
+
+          {rightPanelTab === "ai" ? (
+            <AiNotesPanel
+              recordingId={recordingId}
+              sourceBlob={sourceBlob}
+              clips={clips}
+              duration={duration}
+              currentEditedTime={playhead}
+              isExporting={isExporting}
+              onSeekTimestamp={(origSec, editedSec) => performSeek(origSec, editedSec)}
+            />
+          ) : (
+            <>
           <h3 className="panel-title">Properties</h3>
 
           {selectedClip ? (
@@ -1300,8 +1308,8 @@ function Editor() {
                   videoRef.current.pause();
                 }
                 setIsExporting(true);
+                aiScheduler.setBusy("export", true);
                 setExportProgress(0);
-                setMp4ConvertProgress(0);
                 setExportError(null);
                 setExportSuccess(null);
                 // Create a fresh cancel ref for this export run
@@ -1325,7 +1333,6 @@ function Editor() {
                   // Phase 2: Convert WebM → MP4 via FFmpeg.wasm
                   const mp4Blob = await convertToMp4(webmBlob, (p) => {
                     setExportProgress(60 + Math.round(p * 0.4)); // 60→100%
-                    setMp4ConvertProgress(p);
                   });
 
                   const ext = "mp4";
@@ -1348,6 +1355,7 @@ function Editor() {
                     setExportError(err.message || "Export failed.");
                   }
                 } finally {
+                  aiScheduler.setBusy("export", false);
                   URL.revokeObjectURL(freshUrl);
                   setIsExporting(false);
                 }
@@ -1376,6 +1384,8 @@ function Editor() {
               ℹ️ Phase 1: Re-encodes via Canvas + MediaRecorder. Phase 2: Converts to real MP4 (H.264 + AAC) via FFmpeg.wasm. Applies split, trim, deletes &amp; color filters. Original recording is never modified.
             </div>
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>

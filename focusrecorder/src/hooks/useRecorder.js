@@ -4,6 +4,7 @@ import { saveRecording } from "../services/db";
 import fixWebmDuration from "fix-webm-duration";
 import { loadSettings, saveSettings } from "../services/settings";
 import { convertToMp4, preloadFFmpeg } from "../utils/mp4Converter";
+import { aiScheduler } from "../services/ai/aiScheduler";
 
 const QUALITY_MAP = {
   "720p": { width: 1280, height: 720, bitrate: 6_000_000 },
@@ -67,159 +68,6 @@ function getBestMimeType(hasAudio = true) {
  *
  * Duration stored in file = durationMs (when timecodeScale = 1,000,000 ns = 1ms/tick).
  */
-function getWebmDurationFromClusters(arrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-
-  // Reads EBML variable-length integer (VINT) for SIZE fields — strips marker bit
-  function readVint(offset) {
-    if (offset >= bytes.length) return null;
-    const first = bytes[offset];
-    if (first === 0) return null; // invalid
-    let mask = 0x80;
-    let length = 1;
-    while (mask > 0 && (first & mask) === 0) {
-      mask >>= 1;
-      length++;
-    }
-    if (length > 8 || offset + length > bytes.length) return null;
-    // Check for unknown-size sentinel (all data bits are 1)
-    let isUnknown = (first & (mask - 1)) === (mask - 1);
-    for (let i = 1; i < length && isUnknown; i++) {
-      if (bytes[offset + i] !== 0xFF) isUnknown = false;
-    }
-    let value = first & (mask - 1);
-    for (let i = 1; i < length; i++) {
-      value = (value * 256) + bytes[offset + i];
-    }
-    return { value, length, isUnknown };
-  }
-
-  // Reads EBML Element ID — keeps marker bit (EBML IDs include their marker bits)
-  function readId(offset) {
-    if (offset >= bytes.length) return null;
-    const first = bytes[offset];
-    if (first === 0) return null;
-    let mask = 0x80;
-    let length = 1;
-    while (mask > 0 && (first & mask) === 0) {
-      mask >>= 1;
-      length++;
-    }
-    if (length > 8 || offset + length > bytes.length) return null;
-    let id = 0;
-    for (let i = 0; i < length; i++) {
-      id = (id * 256) + bytes[offset + i];
-    }
-    return { id, length };
-  }
-
-  let offset = 0;
-  let lastTimecode = 0;
-  let lastBlockOffset = 0;
-
-  // 1. Parse EBML Header
-  const headerId = readId(offset);
-  if (!headerId) return 0;
-  offset += headerId.length;
-  const headerSize = readVint(offset);
-  if (!headerSize) return 0;
-  offset += headerSize.length + headerSize.value;
-
-  // 2. Parse Segment
-  const segmentId = readId(offset);
-  if (!segmentId || segmentId.id !== 0x18538067) return 0;
-  offset += segmentId.length;
-  const segmentSize = readVint(offset);
-  if (!segmentSize) return 0;
-  offset += segmentSize.length;
-
-  const segmentEnd = segmentSize.isUnknown ? bytes.length : Math.min(offset + segmentSize.value, bytes.length);
-
-  let lastClusterOffset = -1;
-  let lastClusterSize = 0;
-
-  // 3. Scan inside Segment for Clusters
-  while (offset < segmentEnd && offset < bytes.length - 4) {
-    const idInfo = readId(offset);
-    if (!idInfo) break;
-    offset += idInfo.length;
-    const sizeInfo = readVint(offset);
-    if (!sizeInfo) break;
-    offset += sizeInfo.length;
-
-    // Cluster ID: 0x1F43B675
-    if (idInfo.id === 0x1F43B675) {
-      lastClusterOffset = offset;
-      lastClusterSize = sizeInfo.value;
-    }
-
-    if (sizeInfo.isUnknown) break;
-    offset += sizeInfo.value;
-  }
-
-  // 4. Parse only the last Cluster content to find Timecode and max Block offset
-  if (lastClusterOffset !== -1) {
-    let clusterOffset = lastClusterOffset;
-    const clusterEnd = Math.min(clusterOffset + lastClusterSize, bytes.length);
-
-    while (clusterOffset < clusterEnd && clusterOffset < bytes.length - 4) {
-      const itemId = readId(clusterOffset);
-      if (!itemId) break;
-      clusterOffset += itemId.length;
-      const itemSize = readVint(clusterOffset);
-      if (!itemSize) break;
-      clusterOffset += itemSize.length;
-
-      // Timecode ID: 0xE7
-      if (itemId.id === 0xE7) {
-        let tc = 0;
-        for (let k = 0; k < itemSize.value; k++) {
-          tc = (tc * 256) + bytes[clusterOffset + k];
-        }
-        lastTimecode = tc;
-      }
-      // SimpleBlock ID: 0xA3
-      else if (itemId.id === 0xA3) {
-        const trackVal = readVint(clusterOffset);
-        if (trackVal) {
-          const timeOffsetStart = clusterOffset + trackVal.length;
-          const timeOffset = (bytes[timeOffsetStart] << 8) | bytes[timeOffsetStart + 1];
-          const signedTimeOffset = (timeOffset << 16) >> 16;
-          lastBlockOffset = Math.max(lastBlockOffset, signedTimeOffset);
-        }
-      }
-      // BlockGroup ID: 0xA0
-      else if (itemId.id === 0xA0) {
-        const bgEnd = clusterOffset + itemSize.value;
-        let bgOffset = clusterOffset;
-        while (bgOffset < bgEnd) {
-          const bgItemId = readId(bgOffset);
-          if (!bgItemId) break;
-          bgOffset += bgItemId.length;
-          const bgItemSize = readVint(bgOffset);
-          if (!bgItemSize) break;
-          bgOffset += bgItemSize.length;
-
-          if (bgItemId.id === 0xA1) { // Block
-            const trackVal = readVint(bgOffset);
-            if (trackVal) {
-              const timeOffsetStart = bgOffset + trackVal.length;
-              const timeOffset = (bytes[timeOffsetStart] << 8) | bytes[timeOffsetStart + 1];
-              const signedTimeOffset = (timeOffset << 16) >> 16;
-              lastBlockOffset = Math.max(lastBlockOffset, signedTimeOffset);
-            }
-          }
-          bgOffset += bgItemSize.value;
-        }
-      }
-
-      clusterOffset += itemSize.value;
-    }
-  }
-
-  return lastTimecode + lastBlockOffset;
-}
-
 function setWebmDuration(arrayBuffer, durationMs) {
   const bytes = new Uint8Array(arrayBuffer);
   const dataView = new DataView(arrayBuffer);
@@ -886,7 +734,8 @@ export function useRecorder() {
       camInitPromiseRef.current = new Promise((r) => {
         resolveInit = r;
       });
-      startCamStream()
+      Promise.resolve()
+        .then(() => startCamStream())
         .then((stream) => {
           setCamReady(false);
           attachAndWatchCam(stream);
@@ -1251,10 +1100,10 @@ export function useRecorder() {
             const drawH = vH * scale;
             const drawX = (outW - drawW) / 2;
             const drawY = (outH - drawH) / 2;
-            try { ctx.drawImage(rVideo, drawX, drawY, drawW, drawH); } catch (e) { /**/ }
+            try { ctx.drawImage(rVideo, drawX, drawY, drawW, drawH); } catch { /* ignore draw frame race */ }
           } else if (rVideo && rVideo.readyState >= 1) {
             // Dimensions not yet known — fill canvas as best-effort
-            try { ctx.drawImage(rVideo, 0, 0, outW, outH); } catch (e) { /**/ }
+            try { ctx.drawImage(rVideo, 0, 0, outW, outH); } catch { /* ignore draw frame race */ }
           }
 
           // Sub-pixel flicker to prevent captureStream() from stalling on static frames
@@ -1335,7 +1184,7 @@ export function useRecorder() {
           // Signal captureStream() that a new frame is ready (required for requestFrame API)
           if (canvasVideoTrackRef.current &&
             typeof canvasVideoTrackRef.current.requestFrame === "function") {
-            try { canvasVideoTrackRef.current.requestFrame(); } catch (e) { /**/ }
+            try { canvasVideoTrackRef.current.requestFrame(); } catch { /* ignore requestFrame unsupported */ }
           }
         };
 
@@ -1431,7 +1280,7 @@ export function useRecorder() {
 
             // Trigger Desktop Notification if enabled
             if (currentSettings.notifications && typeof Notification !== "undefined" && Notification.permission === "granted") {
-              try { new Notification("FocusRecorder", { body: "Recording saved to Library!" }); } catch (e) { /* ignore */ }
+              try { new Notification("FocusRecorder", { body: "Recording saved to Library!" }); } catch { /* ignore */ }
             }
 
             // Trigger download as .mp4
@@ -1502,7 +1351,7 @@ export function useRecorder() {
       }
       setStatus("idle");
     }
-  }, [quality, fps, micOn, audioOn, camOn, captureMode, startTimer, stopTimer, teardownAllStreams, handleShareEnded]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [quality, fps, micOn, audioOn, camOn, captureMode, startTimer, stopTimer, teardownAllStreams, handleShareEnded]);
 
   // ── pauseRecording ────────────────────────────────────────────────────────
   const pauseRecording = useCallback(() => {
@@ -1538,7 +1387,7 @@ export function useRecorder() {
       await saveRecording(pendingRecording.recordData);
 
       if (currentSettings.notifications && typeof Notification !== "undefined" && Notification.permission === "granted") {
-        try { new Notification("FocusRecorder", { body: "Recording saved to Library!" }); } catch (e) { /* ignore */ }
+        try { new Notification("FocusRecorder", { body: "Recording saved to Library!" }); } catch { /* ignore */ }
       }
 
       const url = URL.createObjectURL(pendingRecording.finalBlob);
@@ -1644,6 +1493,23 @@ export function useRecorder() {
   useEffect(() => { stopRecordingRef.current = stopRecording; }, [stopRecording]);
   useEffect(() => { pauseRecordingRef.current = pauseRecording; }, [pauseRecording]);
   useEffect(() => { resumeRecordingRef.current = resumeRecording; }, [resumeRecording]);
+
+  // Prevent heavy post-recording AI from running while capture or saving is active
+  useEffect(() => {
+    const busy =
+      status === "requesting" ||
+      status === "countdown" ||
+      status === "recording" ||
+      status === "paused" ||
+      status === "saving";
+    aiScheduler.setBusy("recording", busy);
+  }, [status]);
+
+  useEffect(() => {
+    return () => {
+      aiScheduler.setBusy("recording", false);
+    };
+  }, []);
 
   return {
     status,
