@@ -29,6 +29,11 @@ export const DEFAULT_SETTINGS = {
   showCursor:       true,
   clickHighlight:   false,
 
+  // Local AI Notes (Phase 6B: English recorded transcription, OCR & extractive notes)
+  aiAsrModel:           "Xenova/whisper-tiny",
+  aiAsrThreads:         1,     // 1 = <= 1.8 GB peak total Chrome WS; 2 = fast balanced
+  aiOcrSmallTextBoost:  false, // Opt-in 2x canvas upscale for dense IDE/terminal text
+
   // Storage
   // savePath removed: browser standard downloads used
 
@@ -64,10 +69,16 @@ export function loadSettings() {
     if (migrated.defaultWebcam && !migrated.webcamId) {
       migrated.webcamId = migrated.defaultWebcam === "default" ? "" : migrated.defaultWebcam;
     }
-    // Normalise fps to number
+    // Normalise numeric fields
     if (typeof migrated.fps === "string") {
       migrated.fps = Number(migrated.fps) || DEFAULT_SETTINGS.fps;
     }
+    if (typeof migrated.aiAsrThreads === "string") {
+      migrated.aiAsrThreads = Number(migrated.aiAsrThreads) || DEFAULT_SETTINGS.aiAsrThreads;
+    }
+    // Enforce verified memory-safe default model scope (Whisper Tiny q8)
+    migrated.aiAsrModel = DEFAULT_SETTINGS.aiAsrModel;
+    migrated.aiAsrThreads = migrated.aiAsrThreads === 2 ? 2 : 1;
 
     return { ...DEFAULT_SETTINGS, ...migrated };
   } catch {
