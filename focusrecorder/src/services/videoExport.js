@@ -455,18 +455,18 @@ export async function exportVideo({
   let audioDest = null;
 
   const cleanup = () => {
-    try { video.pause(); } catch (_) {}
-    try { video.src = ""; } catch (_) {}
+    try { video.pause(); } catch { /* ignore */ }
+    try { video.src = ""; } catch { /* ignore */ }
     try {
       if (document.body.contains(video)) {
         document.body.removeChild(video);
       }
-    } catch (_) {}
+    } catch { /* ignore */ }
     try {
       if (audioCtx && audioCtx.state !== "closed") {
         audioCtx.close();
       }
-    } catch (_) {}
+    } catch { /* ignore */ }
   };
 
   try {
@@ -520,7 +520,7 @@ export async function exportVideo({
 
     try {
       recorder = new MediaRecorder(canvasStream, recorderOptions);
-    } catch (e) {
+    } catch {
       recorder = new MediaRecorder(canvasStream);
     }
 
@@ -591,7 +591,7 @@ export async function exportVideo({
       if (recorder.state !== "inactive") {
         recorder.requestData();
       }
-    } catch (_) {}
+    } catch { /* ignore */ }
     await new Promise((r) => setTimeout(r, 200));
 
     // ── 8. Collect Raw Blob ──
@@ -607,7 +607,7 @@ export async function exportVideo({
         if (recorder.state !== "inactive") {
           recorder.stop();
         }
-      } catch (err) {
+      } catch {
         if (recorder.state !== "inactive") recorder.stop();
       }
     });
