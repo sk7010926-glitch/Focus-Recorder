@@ -27,7 +27,7 @@ export const GREETING_FILLER_RE = /^(?:good (?:morning|afternoon|evening)|hey (?
 
 const UI_CHROME_RE = /^(?:File\s+Edit\s+(?:Selection|View|Go|Run)\b.*|EXPLORER|OUTLINE|TIMELINE|PROBLEMS|OUTPUT|DEBUG\s+CONSOLE|TERMINAL|Ln\s+\d+,\s*Col\s+\d+.*)$/i;
 
-const STRONG_CODE_LINE_RE = /^(?:\}?\s*(?:catch\s*\(|else\s*(?:if\s*\(|\{)|finally\s*\{)|(?:export\s+(?:default\s+)?(?:async\s+)?)?(?:function|class|interface|type|enum)\s+[A-Za-z_$]|(?:export\s+)?(?:const|let|var)\s+(?:[A-Za-z_$][\w$]*|\{[^}]+\}|\[[^\]]+\])\s*=|import\s+(?:\{[^}]+\}|[*\w$]+)\s+from\b|from\s+[\w.]+\s+import\b|def\s+[A-Za-z_]\w*\s*\(|try\s*\{|(?:if|else\s+if|for|while|switch)\s*\(.+\)\s*(?:\{|await\b|return\b|throw\b|[A-Za-z_$][\w$.]*\s*(?:=|;|\())|return(?:\s+[^;]+;|\s*\{|\s*\[|\s+(?:null|true|false|undefined)\b|\s*$)|SELECT\s+.+\s+FROM\s+\w+)/;
+const STRONG_CODE_LINE_RE = /^(?:\}?\s*(?:catch\s*\(|else\s*(?:if\s*\(|\{)|finally\s*\{)|(?:export\s+(?:default\s+)?(?:async\s+)?)?(?:function|class|interface|type|enum)\s+[A-Za-z_$]|(?:export\s+)?(?:const|let|var)\s+(?:[A-Za-z_$][\w$]*|\{[^}]+\}|\[[^\]]+\])\s*=|import\s+(?:\{[^}]+\}|[*\w$]+)\s+from\b|from\s+[\w.]+\s+import\b|def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*(?:->\s*[^:]+)?\s*:|for\s+[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*\s+in\s+.+:|while\s+.+:|elif\s+.+:|except(?:\s+[^:]+)?\s*:|with\s+.+\s+as\s+[A-Za-z_]\w*\s*:|try\s*[:{]|(?:if|else\s+if|for|while|switch)\s*\(.+\)\s*(?:\{|await\b|return\b|throw\b|[A-Za-z_$][\w$.]*\s*(?:=|;|\())|return(?:\s+[^;]+;|\s*\{|\s*\[|\s+(?:null|true|false|undefined)\b|\s*$)|SELECT\s+.+\s+FROM\s+\w+)/;
 
 const CLI_CMD_RE = /^(?:\$\s+)?(?:node|npm|npx|pnpm|yarn|git|ffmpeg|python3?|pytest|curl|docker)\s+(?:run|install|ci|test|build|exec|add|commit|push|pull|checkout|status|[\w./-]+\.(?:mjs|js|ts|py|sh)|--?[a-z])/i;
 
@@ -48,7 +48,7 @@ export function cleanDisplayText(raw) {
 export function isCodeLine(line) {
   const s = String(line ?? '').trim();
   if (!s) return false;
-  if (STRONG_CODE_LINE_RE.test(s) || CLI_CMD_RE.test(s) || BRACE_DELIM_RE.test(s)) {
+  if (STRONG_CODE_LINE_RE.test(s) || CLI_CMD_RE.test(s)) {
     return true;
   }
   if (ASSIGN_OR_CALL_RE.test(s) && s.length <= 140) {
@@ -62,7 +62,7 @@ export function isCodeLine(line) {
 
 export function looksLikeCodeBlock(text) {
   const raw = String(text ?? '').trim();
-  if (!raw) return false;
+  if (!raw || BRACE_DELIM_RE.test(raw) || !/[A-Za-z0-9]/.test(raw)) return false;
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length === 0) return false;
   if (lines.length === 1) {
@@ -83,8 +83,7 @@ export function splitOcrFrameIntoTypedSegments(rawText) {
     .normalize('NFC')
     .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l && !UI_CHROME_RE.test(l));
+    .filter((l) => l.trim() && !UI_CHROME_RE.test(l.trim()));
 
   const out = [];
   let codeBuf = [];
@@ -92,7 +91,8 @@ export function splitOcrFrameIntoTypedSegments(rawText) {
 
   const flushCode = () => {
     if (codeBuf.length === 0) return;
-    out.push({ text: codeBuf.join('\n'), cleanText: codeBuf.join(' '), isCode: true });
+    // Preserve original multi-line code indentation cleanly while computing trimmed cleanText
+    out.push({ text: codeBuf.join('\n'), cleanText: codeBuf.map((l) => l.trim()).join(' '), isCode: true });
     codeBuf = [];
   };
 
@@ -102,10 +102,14 @@ export function splitOcrFrameIntoTypedSegments(rawText) {
     proseBuf = '';
   };
 
-  for (const rawLine of lines) {
-    if (isCodeLine(rawLine)) {
+  for (const origLine of lines) {
+    const rawLine = origLine.trim();
+    if (isCodeLine(rawLine) || (codeBuf.length > 0 && BRACE_DELIM_RE.test(rawLine))) {
       flushProse();
-      codeBuf.push(rawLine);
+      codeBuf.push(origLine.replace(/\s+$/, ''));
+      continue;
+    }
+    if (BRACE_DELIM_RE.test(rawLine)) {
       continue;
     }
 
@@ -398,10 +402,12 @@ export function summarizeExtractive(timelineInput, options = {}) {
     const domainBoost = Math.min(0.45, cueHits * 0.2);
     const entityBoost = Math.min(0.35, c.entitySet.size * 0.08);
 
-    // Favor complete informative sentences over short standalone titles
+    // Favor complete informative prose sentences over short titles, diagram arrows, or symbol noise
     const tokLen = c.toks.length;
     const isShortTitleOnly = c.source === 'ocr' && tokLen <= 5 && !/[.!?]$/.test(c.text);
-    const lengthPenalty = isShortTitleOnly ? -0.35 : (tokLen < 5 ? -0.25 : (tokLen > 55 ? -0.15 : 0));
+    const isDiagramOrNoisy = /-->|\b[A-Z]\s+[A-Z]\[[^\]]+\]|<\/>\s*(?:Python|JavaScript|Bash)\b|\|\s*,\s*\w+|\([0-9](?!\))|\b[a-z][A-Z]{2,}\b|©\s*\(|\s\.[a-z]\b|~~/.test(c.text);
+    const lengthPenalty = (isShortTitleOnly ? -0.35 : (tokLen < 5 ? -0.25 : (tokLen > 55 ? -0.15 : 0)))
+      + (isDiagramOrNoisy ? -0.9 : 0);
 
     c.baseScore =
       0.32 * Math.min(2, c.tfidfNorm / 4) +
@@ -522,10 +528,18 @@ export function summarizeExtractive(timelineInput, options = {}) {
     evidenceRefs: s.evidenceRefs,
   }));
 
-  // 5. Build clean readable extractive overview from top grounded prose statements (never raw code fragments)
+  // 5. Build clean readable extractive overview from top grounded prose statements (never table dumps or code fragments)
+    const isOverviewProse = (text) => {
+    const t = String(text ?? '');
+    if ((t.match(/\b\d{2}:\d{2}\b/g) ?? []).length >= 2) return false;
+    if (/^(?:Time\s+Information|Feature\s+Human\s+ability|Timestamp\s+Transcript)\b/i.test(t)) return false;
+    if (/-->|\b[A-Z]\s+[A-Z]\[[^\]]+\]|<\/>|\|[,\s]|\([0-9](?!\))|\b[a-z][A-Z]{2,}\b|©\s*\(|\s\.[a-z]\b/.test(t)) return false;
+    return true;
+  };
   const rankedAnchors = [...selected].sort((a, b) => b.baseScore - a.baseScore);
-  const proseAnchors = rankedAnchors.filter((a) => !a.isCode);
-  const leadAnchors = (proseAnchors.length > 0 ? proseAnchors : rankedAnchors).slice(0, 2);
+  const proseAnchors = rankedAnchors.filter((a) => !a.isCode && isOverviewProse(a.text));
+  const fallbackProse = rankedAnchors.filter((a) => !a.isCode);
+  const leadAnchors = (proseAnchors.length > 0 ? proseAnchors : (fallbackProse.length > 0 ? fallbackProse : rankedAnchors)).slice(0, 2);
   const overviewParts = leadAnchors.map((a) => {
     const clean = a.text.replace(/\s+/g, ' ').trim();
     return /[.!?]$/.test(clean) ? clean : `${clean}.`;

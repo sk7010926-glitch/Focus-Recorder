@@ -102,7 +102,7 @@ export function splitPcmIntoSpeechSegments(
   pcm,
   sampleRate = 16000,
   activity = null,
-  { minSilenceMs = 1100, padMs = 300, maxSegmentSec = 29 } = {}
+  { minSilenceMs = 2400, padMs = 300, maxSegmentSec = 26 } = {}
 ) {
   if (!pcm || pcm.length === 0) return [];
   const act = activity ?? analyzeAudioActivity(pcm, sampleRate);
@@ -290,7 +290,7 @@ function trimCrossChunkWordOverlap(prevText, curText) {
 }
 
 export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity = null, options = {}) {
-  const { pcm = null, sampleRate = 16000 } = options;
+  const { pcm = null, sampleRate = 16000, retriedLoopSegments = 0 } = options;
   const rawChunks = Array.isArray(rawResult?.chunks) ? rawResult.chunks : [];
   const cleanChunks = [];
   let filteredNonSpeech = 0;
@@ -349,23 +349,31 @@ export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity
       }
     }
 
-    // Deduplicate chunk-seam overlaps and immediate short stutters
+    // Deduplicate chunk-seam overlaps and decoder loop chunks (even with 2-6s spaced hallucinations)
     const prevChunk = cleanChunks[cleanChunks.length - 1];
     const prevChunkEnd = prevChunk?.timestamp?.[1];
-    if (prevChunk && Number.isFinite(prevChunkEnd) && clampedStart - prevChunkEnd <= 1.5) {
+    if (prevChunk && Number.isFinite(prevChunkEnd)) {
+      const gap = clampedStart - prevChunkEnd;
       const prevNorm = normalizeMatchWords(prevChunk.text);
       const curNorm = normalizeMatchWords(text);
-    if (curNorm.length > 0 && curNorm.length <= 12 && prevNorm.join(" ") === curNorm.join(" ")) {
-      filteredRepeatedChunks++;
-      continue;
-    }
-      const overlap = trimCrossChunkWordOverlap(prevChunk.text, text);
-      if (overlap.trimmed) {
-        dedupedOverlaps++;
-        text = overlap.text;
-        if (!text) {
-          filteredRepeatedChunks++;
-          continue;
+      if (
+        gap <= 8.0 &&
+        curNorm.length > 0 &&
+        curNorm.length <= 16 &&
+        prevNorm.join(" ") === curNorm.join(" ")
+      ) {
+        filteredRepeatedChunks++;
+        continue;
+      }
+      if (gap <= 1.5) {
+        const overlap = trimCrossChunkWordOverlap(prevChunk.text, text);
+        if (overlap.trimmed) {
+          dedupedOverlaps++;
+          text = overlap.text;
+          if (!text) {
+            filteredRepeatedChunks++;
+            continue;
+          }
         }
       }
     }
@@ -386,9 +394,15 @@ export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity
     }
   }
 
+  const uncertainLanguageNotice =
+    retriedLoopSegments > 0 || collapsedLoops >= 2 || filteredRepeatedChunks >= 2
+      ? "Audio appears to include non-English, code-switched, or unclear speech. English-only transcription preserved clear English words and filtered repeated decoder loops without inventing missing text."
+      : null;
+
   return {
     text: fullText,
     chunks: cleanChunks,
+    uncertainLanguageNotice,
     guardStats: {
       filteredNonSpeech,
       filteredSilentWindow,
@@ -396,6 +410,7 @@ export function sanitizeTranscriptionResult(rawResult, durationSeconds, activity
       filteredRepeatedChunks,
       dedupedOverlaps,
       collapsedLoops,
+      retriedLoopSegments,
       repairedTimestamps,
     },
   };

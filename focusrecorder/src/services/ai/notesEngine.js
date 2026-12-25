@@ -16,9 +16,13 @@ export { normalizeActiveSegments, mapTranscriptToEditedTimeline, ingestMultimoda
 
 const TRANSITION_CUE_RE = /^(?:now let us|moving on to|next topic|in summary|second bug|first bug|first decision|finally|key limitation|root cause|action summary|for phase 2|however,|in section|part \d)\b/i;
 
-const DEFINITION_RE = /\b(?:defined as|is called|means(?:\s+that)?\b|refers to|requires strictly|formula|quorum rule|invariant|theorem|rule\b|target\s+(?:commit|heap|ram|accuracy|thresholds?)|thresholds?\b|policy\s*=|backoff\b.*\bfactor|q\s*=|f\s*=|t_[a-z]+\s*=)/i;
+const INSTRUCTION_RE = /^(?:step\s*\d*\s*[:.-]|(?:please\s+)?(?:click|open|run|select|enable|disable|press|stop|save|copy|restart|install)\b)|\b(?:click\s+panni|enable\s+pannu|open\s+pannu|start\s+pannu|record\s+pannu|generate\s+pannu|click\s+generate|make\s+sure\s+to|remember\s+to)\b/i;
 
-const EXAMPLE_RE = /\b(?:for example|for instance|e\.g\.|such as|suppose\b|case in point|tolerates\s+(?:one|two|\d+)|rescued\s+\d+|reclaimed\s+\d+|leaked\b|dropped?\b.*\bbackpressure|causes out-of-memory|3-node|5-node|demo\b|illustration|fallback keeps)\b/i;
+const DECISION_RE = /\b(?:decided|decision|agreed|action item|owner|assigned to|deadline|due on|final decision|approved|ship on)\b/i;
+
+const DEFINITION_RE = /\b(?:defined as|is called|is used to|means(?:\s+that)?\b|refers to|requires strictly|generates numbers|formula|quorum rule|invariant|theorem|rule\b|target\s+(?:commit|heap|ram|accuracy|thresholds?)|thresholds?\b|policy\s*=|backoff\b.*\bfactor|q\s*=|f\s*=|t_[a-z]+\s*=)\b|^(?:definition|topic|input|technology)\s*:/i;
+
+const EXAMPLE_RE = /\b(?:for example|for instance|e\.g\.|such as|suppose\b|case in point|tolerates\s+(?:one|two|\d+)|rescued\s+\d+|reclaimed\s+\d+|leaked\b|dropped?\b.*\bbackpressure|causes out-of-memory|3-node|5-node|demo\b|illustration|fallback keeps|example output|easy memory trick)\b/i;
 
 function cleanOcrText(raw) {
   return cleanDisplayText(raw).replace(/\|/g, ' | ').replace(/\s+/g, ' ').trim();
@@ -194,6 +198,9 @@ export function splitAtomicStatements(unit) {
         out.push({ text: seg.text, cleanText: seg.cleanText, isCode: true, unit });
         continue;
       }
+      if (/-->|\b[A-Z]\s+[A-Z]\[[^\]]+\]|^<\/>\s*\w+|\([0-9](?!\))|\b[a-z][A-Z]{2,}\b|©\s*\(/.test(seg.cleanText)) {
+        continue;
+      }
       if (contentTokens(seg.cleanText).length < 2) continue;
       const hasEntities = extractVerifiableEntities(seg.cleanText).length > 0;
       if (GREETING_FILLER_RE.test(seg.cleanText) && !hasEntities && typed.length > 1) {
@@ -267,7 +274,8 @@ export function segmentIntoTopics(preparedUnits, durationSec = 0) {
     const simWithTopic = jaccardSet(u.tokSet, current.tokSet);
     const hasSubstantiveTopic = current.units.length >= 2 || (current.end - current.start) >= 45;
 
-    const isOcrShift = u.source === 'ocr' && u.start > current.start + 15 && simWithTopic < 0.14 && hasSubstantiveTopic;
+    const isExplicitHeader = u.source === 'ocr' && /^(?:topic|feature\s+\d+|step\s+\d+|part\s+\d+|chapter\s+\d+|section\s+\d+)\s*:/i.test(u.text);
+    const isOcrShift = u.source === 'ocr' && (u.start > current.start + 15 || (isExplicitHeader && u.start >= current.start + 6)) && simWithTopic < (isExplicitHeader ? 0.22 : 0.14) && (hasSubstantiveTopic || isExplicitHeader);
     const isCueShift = u.source === 'transcript' && TRANSITION_CUE_RE.test(u.text) && hasSubstantiveTopic && simWithTopic < 0.22;
     const isGapShift = u.start - prevEnd >= minTopicGap && simWithTopic < 0.18 && current.units.length >= 2;
     const isLexicalDip = hasSubstantiveTopic && current.units.length >= 3 && simWithTopic < 0.08 && (u.start - current.start) >= 90;
@@ -311,7 +319,13 @@ export function segmentIntoTopics(preparedUnits, durationSec = 0) {
 }
 
 export function deriveGroundedHeading(group) {
-  // 1. Prefer grounded OCR slide/board title if concise and non-code
+  // 1. Prefer explicit section headers ("Topic:", "Feature N:", "Step N:") or grounded OCR slide title
+  for (const u of group.units) {
+    if (u.source !== 'ocr') continue;
+    const rawLines = String(u.rawText ?? u.text ?? '').split(/\r?\n/).map((l) => cleanOcrText(l)).filter(Boolean);
+    const headerLine = rawLines.find((l) => /^(?:topic|feature\s+\d+|step\s+\d+|part\s+\d+|chapter\s+\d+|section\s+\d+)\s*:/i.test(l) && tokens(l).length <= 10);
+    if (headerLine) return headerLine.replace(/[:\-|]+$/, '').trim();
+  }
   for (const u of group.units) {
     if (u.source !== 'ocr') continue;
     const typed = splitOcrFrameIntoTypedSegments(u.rawText ?? u.text);
@@ -345,6 +359,8 @@ export function deriveGroundedHeading(group) {
 export function classifyStatementCategory(stmt) {
   if (stmt.isCode) return 'codeSnippets';
   if (DEFINITION_RE.test(stmt.cleanText)) return 'definitions';
+  if (INSTRUCTION_RE.test(stmt.cleanText)) return 'importantInstructions';
+  if (DECISION_RE.test(stmt.cleanText)) return 'decisions';
   if (EXAMPLE_RE.test(stmt.cleanText)) return 'examples';
   return 'keyPoints';
 }
@@ -383,6 +399,9 @@ export function renderNotesMarkdown(notesResult) {
 
   for (const topic of notesResult.topics) {
     lines.push(`## ${topic.index}. ${topic.heading} [${topic.start.toFixed(1)}s - ${topic.end.toFixed(1)}s]`, '');
+    if (topic.overview) {
+      lines.push(`_Overview:_ ${topic.overview}`, '');
+    }
 
     const writeSection = (label, items) => {
       if (!items || items.length === 0) return;
@@ -394,9 +413,11 @@ export function renderNotesMarkdown(notesResult) {
       lines.push('');
     };
 
-    writeSection('Definitions & Rules', topic.definitions);
-    writeSection('Key Points & Decisions', topic.keyPoints);
-    writeSection('Examples & Benchmarks', topic.examples);
+    writeSection('Definitions', topic.definitions);
+    writeSection('Important Instructions', topic.importantInstructions);
+    writeSection('Decisions & Action Items', topic.decisions);
+    writeSection('Key Points', topic.keyPoints);
+    writeSection('Examples', topic.examples);
 
     if (topic.codeSnippets?.length) {
       lines.push('### Code Snippets & Commands');
@@ -454,6 +475,7 @@ export function generateStructuredNotes(timelineInput, options = {}) {
 
   const topicGroups = segmentIntoTopics(preparedUnits, durationSec);
   const globalSeenTokenSets = [];
+  const globalSeenCodeKeys = new Set();
   const topics = [];
   const flatItems = [];
 
@@ -461,6 +483,8 @@ export function generateStructuredNotes(timelineInput, options = {}) {
     const grp = topicGroups[idx];
     const heading = deriveGroundedHeading(grp, idx + 1);
     const definitions = [];
+    const importantInstructions = [];
+    const decisions = [];
     const keyPoints = [];
     const examples = [];
     const codeSnippets = [];
@@ -484,6 +508,14 @@ export function generateStructuredNotes(timelineInput, options = {}) {
         continue;
       }
 
+      if (st.isCode) {
+        const codeKey = st.text.replace(/\s+/g, '');
+        if ([...globalSeenCodeKeys].some((prev) => prev === codeKey || (codeKey.length >= 6 && prev.includes(codeKey)))) {
+          continue;
+        }
+        globalSeenCodeKeys.add(codeKey);
+      }
+
       const stTokSet = new Set(contentTokens(st.cleanText));
       // Global non-code redundancy filter (skip near-identical restatements across or within topics)
       if (!st.isCode && stTokSet.size > 0) {
@@ -501,23 +533,37 @@ export function generateStructuredNotes(timelineInput, options = {}) {
       const item = buildEvidenceLinkItem(st, crossRefs);
       if (category === 'codeSnippets') codeSnippets.push(item);
       else if (category === 'definitions') definitions.push(item);
+      else if (category === 'importantInstructions') importantInstructions.push(item);
+      else if (category === 'decisions') decisions.push(item);
       else if (category === 'examples') examples.push(item);
       else keyPoints.push(item);
 
       flatItems.push({ kind: category, topicIndex: idx + 1, ...item });
     }
 
-    if (definitions.length + keyPoints.length + examples.length + codeSnippets.length === 0) {
+    if (
+      definitions.length +
+        importantInstructions.length +
+        decisions.length +
+        keyPoints.length +
+        examples.length +
+        codeSnippets.length ===
+      0
+    ) {
       continue;
     }
 
+    const overviewCandidate = definitions[0] ?? keyPoints[0] ?? importantInstructions[0] ?? examples[0] ?? null;
     topics.push({
       index: topics.length + 1,
       heading,
+      overview: overviewCandidate ? overviewCandidate.text : '',
       start: grp.start,
       end: grp.end,
       timestamp: [grp.start, grp.end],
       definitions,
+      importantInstructions,
+      decisions,
       keyPoints,
       examples,
       codeSnippets,

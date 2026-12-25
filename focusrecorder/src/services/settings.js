@@ -31,8 +31,10 @@ export const DEFAULT_SETTINGS = {
 
   // Local AI Notes (Phase 6B: English recorded transcription, OCR & extractive notes)
   aiAsrModel:           "Xenova/whisper-tiny",
-  aiAsrThreads:         1,     // 1 = <= 1.8 GB peak total Chrome WS; 2 = fast balanced
+  aiAsrThreads:         2,     // 2 = balanced fast (< 1.85 GB); 1 = <= 1.65 GB low memory
   aiOcrSmallTextBoost:  false, // Opt-in 2x canvas upscale for dense IDE/terminal text
+  aiOcrRegionMode:      "auto", // "auto" | "center" | "full" | "custom"
+  aiOcrCustomRegion:    null,
 
   // Storage
   // savePath removed: browser standard downloads used
@@ -78,7 +80,7 @@ export function loadSettings() {
     }
     // Enforce verified memory-safe default model scope (Whisper Tiny q8)
     migrated.aiAsrModel = DEFAULT_SETTINGS.aiAsrModel;
-    migrated.aiAsrThreads = migrated.aiAsrThreads === 2 ? 2 : 1;
+    migrated.aiAsrThreads = migrated.aiAsrThreads === 1 ? 1 : 2;
 
     return { ...DEFAULT_SETTINGS, ...migrated };
   } catch {

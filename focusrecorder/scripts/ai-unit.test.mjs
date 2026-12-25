@@ -13,7 +13,12 @@ import {
   analyzeAudioActivity,
   splitPcmIntoSpeechSegments,
 } from "../src/services/ai/asrGuards.js";
-import { cleanRecognizedOcrText } from "../src/services/ai/ocrPipeline.js";
+import {
+  cleanRecognizedOcrText,
+  computeThumbFeatures,
+  analyzeVideoLayout,
+  selectOcrKeyframes,
+} from "../src/services/ai/ocrPipeline.js";
 import { summarizeExtractive } from "../src/services/ai/extractiveSummarizer.js";
 import { generateStructuredNotes } from "../src/services/ai/notesEngine.js";
 
@@ -203,5 +208,82 @@ const notesRes = generateStructuredNotes(timelineMixed, { domain: "auto" });
 const totalCodeBlocks = notesRes.topics.reduce((acc, t) => acc + t.codeSnippets.length, 0);
 assert.equal(totalCodeBlocks, 1, "Only the real JS snippet (not the prose slide with parens) should classify as code");
 assert.equal(notesRes.topics[0].codeSnippets[0].code.includes("origSec < 0"), true);
+
+// 6. Python indentation reconstruction + delimiter/noise guards
+const indentedPythonOcr = cleanRecognizedOcrText({
+  lines: [
+    {
+      confidence: 95,
+      bbox: { x0: 120 },
+      text: "for i in range(5):",
+      words: [
+        { text: "for", confidence: 95, bbox: { x0: 120, x1: 145 } },
+        { text: "i", confidence: 95, bbox: { x0: 150, x1: 155 } },
+        { text: "in", confidence: 95, bbox: { x0: 160, x1: 175 } },
+        { text: "range(5):", confidence: 95, bbox: { x0: 180, x1: 245 } },
+      ],
+    },
+    {
+      confidence: 94,
+      bbox: { x0: 156 },
+      text: "print(i)",
+      words: [{ text: "print(i)", confidence: 94, bbox: { x0: 156, x1: 215 } }],
+    },
+    { confidence: 88, text: ")", words: [{ text: ")", confidence: 88, bbox: { x0: 600, x1: 606 } }] },
+  ],
+});
+assert.equal(indentedPythonOcr.includes("for i in range(5):\n    print(i)"), true, "4-space indentation preserved");
+
+// 7. Layout-aware static sidebar, chrome, webcam PiP, and scroll keyframe selection
+const tw = 192;
+const th = 108;
+const synthFrames = [];
+for (let f = 0; f < 8; f += 1) {
+  const rgba = new Uint8ClampedArray(tw * th * 4);
+  const isScrollStep = f >= 1 && f <= 5;
+  for (let y = 0; y < th; y += 1) {
+    for (let x = 0; x < tw; x += 1) {
+      const p = (y * tw + x) * 4;
+      // Static left sidebar (x < 40) & top chrome (y < 10)
+      let lum = 25;
+      if (x >= 132 && y >= 72) {
+        // Active corner webcam PiP even on stationary frames
+        lum = ((x + y + f * 19) % 2 === 0) ? 185 : 55;
+        rgba[p] = lum;
+        rgba[p + 1] = lum - 30;
+        rgba[p + 2] = 40;
+        rgba[p + 3] = 255;
+        continue;
+      }
+      if (x >= 44 && x < 175 && y >= 12 && y < 95 && isScrollStep) {
+        lum = ((y + f * 7) % 5 === 0) ? 210 : 30;
+      }
+      rgba[p] = lum;
+      rgba[p + 1] = lum;
+      rgba[p + 2] = lum;
+      rgba[p + 3] = 255;
+    }
+  }
+  synthFrames.push({ ts: f * 1.5, ...computeThumbFeatures(rgba, tw, th) });
+}
+const detectedLayout = analyzeVideoLayout(synthFrames, 1920, 1080, { regionMode: "auto" });
+assert.equal(detectedLayout.isScrolling, true);
+assert.ok(detectedLayout.roi.x >= 250, "Static left sidebar cropped cleanly");
+assert.equal(detectedLayout.pipMask?.name, "bottom-right", "Bottom-right webcam PiP detected cleanly");
+const plan = selectOcrKeyframes(synthFrames, detectedLayout, 1920, 1080);
+assert.ok(plan.some((k) => k.isDuplicate), "Settled stationary frames skipped cleanly");
+
+// 8. Uncertain language / loop-retry disclosure notice
+const retryNoticeRes = sanitizeTranscriptionResult(
+  { chunks: [{ timestamp: [0, 3], text: "five AI features work now" }] },
+  5,
+  null,
+  { retriedLoopSegments: 1 }
+);
+assert.ok(
+  typeof retryNoticeRes.uncertainLanguageNotice === "string" &&
+    retryNoticeRes.uncertainLanguageNotice.includes("code-switched"),
+  "Uncertain language notice emitted when decoder loops trigger retry"
+);
 
 console.log("Phase 6B production unit tests (timelineMapper, asrGuards, aiScheduler, ocrPipeline, notes): ALL PASSED");

@@ -393,11 +393,11 @@ function Settings() {
               sub="Use 1 thread on 8 GB systems to reduce peak memory; 2 threads runs faster"
             >
               <select
-                value={settings.aiAsrThreads ?? 1}
+                value={settings.aiAsrThreads ?? 2}
                 onChange={(e) => set("aiAsrThreads", Number(e.target.value))}
               >
-                <option value={1}>Low Memory (1 thread · Recommended)</option>
-                <option value={2}>Balanced (2 threads)</option>
+                <option value={1}>Low Memory (1 thread)</option>
+                <option value={2}>Balanced (2 threads · Recommended)</option>
               </select>
             </SettingRow>
 

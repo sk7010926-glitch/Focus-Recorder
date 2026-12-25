@@ -265,6 +265,7 @@ export function generateTimestampedMultimodalNotes(timelineInput, options = {}) 
 
   const topicGroups = segmentIntoTopics(preparedUnits, durationSec);
   const globalSeenTokenSets = [];
+  const globalSeenCodeKeys = new Set();
   const topics = [];
   const allItems = [];
   const provenanceCounts = { spoken: 0, visual: 0, combined: 0, combined_conflict: 0 };
@@ -273,6 +274,8 @@ export function generateTimestampedMultimodalNotes(timelineInput, options = {}) 
     const grp = topicGroups[idx];
     const heading = deriveGroundedHeading(grp, idx + 1);
     const definitions = [];
+    const importantInstructions = [];
+    const decisions = [];
     const keyPoints = [];
     const examples = [];
     const codeSnippets = [];
@@ -287,6 +290,11 @@ export function generateTimestampedMultimodalNotes(timelineInput, options = {}) 
         const normHead = heading.toLowerCase().replace(/[:\-|]+$/, '').trim();
         if (!st.isCode && normStmt === normHead && grp.units.length > 0 && stmts.length > 1) {
           continue;
+        }
+        if (st.isCode) {
+          const codeKey = st.text.replace(/\s+/g, '');
+          if (globalSeenCodeKeys.has(codeKey)) continue;
+          globalSeenCodeKeys.add(codeKey);
         }
         const stTokSet = new Set(contentTokens(st.cleanText));
         if (!st.isCode && stTokSet.size > 0) {
@@ -342,13 +350,23 @@ export function generateTimestampedMultimodalNotes(timelineInput, options = {}) 
 
         if (category === 'codeSnippets') codeSnippets.push(item);
         else if (category === 'definitions') definitions.push(item);
+        else if (category === 'importantInstructions') importantInstructions.push(item);
+        else if (category === 'decisions') decisions.push(item);
         else if (category === 'examples') examples.push(item);
         else keyPoints.push(item);
         allItems.push(item);
       }
     }
 
-    if (definitions.length + keyPoints.length + examples.length + codeSnippets.length === 0) {
+    if (
+      definitions.length +
+        importantInstructions.length +
+        decisions.length +
+        keyPoints.length +
+        examples.length +
+        codeSnippets.length ===
+      0
+    ) {
       continue;
     }
 
@@ -359,6 +377,8 @@ export function generateTimestampedMultimodalNotes(timelineInput, options = {}) 
       end: grp.end,
       timestamp: [grp.start, grp.end],
       definitions,
+      importantInstructions,
+      decisions,
       keyPoints,
       examples,
       codeSnippets,
@@ -419,9 +439,11 @@ export function renderMultimodalNotesMarkdown(res) {
   for (const topic of res.topics) {
     lines.push(`## ${topic.index}. ${topic.heading} [${topic.start.toFixed(1)}s - ${topic.end.toFixed(1)}s]`, '');
     for (const [label, list] of [
-      ['Definitions & Rules', topic.definitions],
-      ['Key Points & Decisions', topic.keyPoints],
-      ['Examples & Benchmarks', topic.examples],
+      ['Definitions', topic.definitions],
+      ['Important Instructions', topic.importantInstructions],
+      ['Decisions & Action Items', topic.decisions],
+      ['Key Points', topic.keyPoints],
+      ['Examples', topic.examples],
       ['Code Snippets & Commands', topic.codeSnippets],
     ]) {
       if (!list?.length) continue;

@@ -1,8 +1,10 @@
 import {
-  computeFrameSignature,
-  compareFrameSignatures,
+  computeThumbFeatures,
+  analyzeVideoLayout,
+  selectOcrKeyframes,
   preprocessFrameCanvas,
   buildOcrSegments,
+  buildScrollingOcrSegments,
   cleanRecognizedOcrText,
 } from "./ocrPipeline.js";
 
@@ -143,13 +145,16 @@ export function computeAdaptiveSampleInterval(durationSec) {
 
 /**
  * Extract settled-frame text using same-origin Tesseract.js 5.1.1 with
- * 32x18 luma deduplication, dark-theme inversion, and guaranteed worker cleanup.
+ * layout-aware Content-ROI detection (chrome/sidebar/webcam PiP masking),
+ * adaptive resolution, scrolling deduplication, and guaranteed worker cleanup.
  */
 export async function runSameOriginOcr(blob, options = {}) {
   const {
     origin = window.location.origin,
     knownDurationSec = 0,
     smallTextBoost = false,
+    regionMode = "auto",
+    customRegion = null,
     sampleIntervalSec = null,
     signal = null,
     registerCleanup = null,
@@ -211,82 +216,143 @@ export async function runSameOriginOcr(blob, options = {}) {
     }
     if (sampleTimes.length === 0) sampleTimes.push(0);
 
-    const srcCanvas = document.createElement("canvas");
-    const workCanvas = document.createElement("canvas");
-    srcCanvas.width = width;
-    srcCanvas.height = height;
-    const srcCtx = srcCanvas.getContext("2d", { willReadFrequently: true });
+    // Pass 1: Fast low-res layout & motion scan (~192x108) across all timestamps
+    const tScanStart = performance.now();
+    const thumbW = 192;
+    const thumbH = 108;
+    const thumbCanvas = document.createElement("canvas");
+    thumbCanvas.width = thumbW;
+    thumbCanvas.height = thumbH;
+    const thumbCtx = thumbCanvas.getContext("2d", { willReadFrequently: true });
+    const thumbFrames = [];
 
-    let prevSig = null;
+    for (let i = 0; i < sampleTimes.length; i += 1) {
+      if (signal?.aborted) throw new Error("Cancelled during layout scan");
+      const ts = sampleTimes[i];
+      await seekVideoTo(video, ts, signal);
+      thumbCtx.drawImage(video, 0, 0, thumbW, thumbH);
+      const rawThumb = thumbCtx.getImageData(0, 0, thumbW, thumbH);
+      thumbFrames.push({
+        ts,
+        ...computeThumbFeatures(rawThumb.data, thumbW, thumbH),
+      });
+    }
+    const scanMs = performance.now() - tScanStart;
+
+    const layout = analyzeVideoLayout(thumbFrames, width, height, {
+      regionMode,
+      customRegion,
+    });
+    const keyframePlan = selectOcrKeyframes(thumbFrames, layout, width, height);
+
+    // Pass 2: Cropped Content-ROI OCR only on non-duplicate keyframes
+    const { roi, pipMask, isScrolling } = layout;
+    const roiCanvas = document.createElement("canvas");
+    const workCanvas = document.createElement("canvas");
+    roiCanvas.width = roi.w;
+    roiCanvas.height = roi.h;
+    const roiCtx = roiCanvas.getContext("2d", { willReadFrequently: true });
+
+    // Adaptive resolution: light 1.2x upscaling on narrow scrolling ROIs balances sharp small-font glyph recognition & speed
+    const upscaleSetting = smallTextBoost
+      ? 2
+      : (isScrolling && roi.w <= 1100 ? 1.2 : (isScrolling && roi.w <= 1480 ? 1 : "auto"));
+
     let lastRecognizedText = "";
     let ocrExecutedFrames = 0;
     let dedupSkippedFrames = 0;
     const observations = [];
+    const tInferStart = performance.now();
 
-    for (let i = 0; i < sampleTimes.length; i += 1) {
+    for (let i = 0; i < keyframePlan.length; i += 1) {
       if (signal?.aborted) throw new Error("Cancelled during OCR");
+      const plan = keyframePlan[i];
+      const ts = plan.timestampSec;
 
-      const ts = sampleTimes[i];
-      await seekVideoTo(video, ts, signal);
-      if (signal?.aborted) throw new Error("Cancelled during OCR");
-
-      srcCtx.drawImage(video, 0, 0, width, height);
-      const rawImg = srcCtx.getImageData(0, 0, width, height);
-      const sig = computeFrameSignature(rawImg.data, width, height);
-      const dedup = prevSig ? compareFrameSignatures(prevSig, sig) : { isDuplicate: false };
-
-      if (prevSig && dedup.isDuplicate) {
+      if (plan.isDuplicate) {
         dedupSkippedFrames += 1;
         observations.push({
           timestampSec: ts,
           text: lastRecognizedText,
           confidence: null,
           isDuplicate: true,
-          meanLuma: sig.meanLuma,
           ocrMs: 0,
         });
       } else {
-        preprocessFrameCanvas(srcCanvas, workCanvas, {
+        await seekVideoTo(video, ts, signal);
+        if (signal?.aborted) throw new Error("Cancelled before OCR frame recognition");
+
+        roiCtx.drawImage(video, roi.x, roi.y, roi.w, roi.h, 0, 0, roi.w, roi.h);
+        if (pipMask) {
+          // Sample corner edge pixel to paint out live webcam overlay cleanly without high-contrast seams
+          const px = Math.max(0, pipMask.x - roi.x);
+          const py = Math.max(0, pipMask.y - roi.y);
+          const sampleX = Math.max(0, Math.min(roi.w - 1, px > 4 ? px - 4 : 0));
+          const sampleY = Math.max(0, Math.min(roi.h - 1, py > 4 ? py - 4 : 0));
+          const bgPx = roiCtx.getImageData(sampleX, sampleY, 1, 1).data;
+          roiCtx.fillStyle = `rgb(${bgPx[0]}, ${bgPx[1]}, ${bgPx[2]})`;
+          roiCtx.fillRect(px, py, pipMask.w, pipMask.h);
+        }
+
+        preprocessFrameCanvas(roiCanvas, workCanvas, {
           enabled: true,
           autoInvertDark: true,
           contrastStretch: true,
-          upscale: smallTextBoost ? 2 : "auto",
+          upscale: upscaleSetting,
           smallTextBoost,
         });
         if (signal?.aborted) throw new Error("Cancelled before OCR frame recognition");
+
         const tOcr = performance.now();
         const result = await worker.recognize(workCanvas);
         const ocrMs = performance.now() - tOcr;
-        const text = cleanRecognizedOcrText(result?.data ?? result?.data?.text ?? "");
+        const text = cleanRecognizedOcrText(result?.data ?? result?.data?.text ?? "", {
+          isScrolling,
+          roiHeight: workCanvas.height,
+        });
         const confidence = Number.isFinite(result?.data?.confidence) ? result.data.confidence : null;
+
         ocrExecutedFrames += 1;
-        prevSig = sig;
         lastRecognizedText = text;
         observations.push({
           timestampSec: ts,
           text,
           confidence,
           isDuplicate: false,
-          meanLuma: sig.meanLuma,
           ocrMs,
         });
       }
 
       onProgress?.({
         index: i + 1,
-        total: sampleTimes.length,
+        total: keyframePlan.length,
         timestampSec: ts,
         ocrExecutedFrames,
         dedupSkippedFrames,
       });
     }
+    const inferMs = performance.now() - tInferStart;
 
-    const segments = buildOcrSegments(observations, durationSec, { sampleIntervalSec: interval });
+    const segments = isScrolling
+      ? buildScrollingOcrSegments(observations, durationSec, {
+          sampleIntervalSec: interval,
+          roiHeight: workCanvas.height,
+        })
+      : buildOcrSegments(observations, durationSec, { sampleIntervalSec: interval });
+
     return {
       width,
       height,
       durationSec,
       workerInitMs,
+      scanMs,
+      inferMs,
+      layout: {
+        regionMode: layout.regionMode,
+        roi: layout.roi,
+        pipMask: layout.pipMask,
+        isScrolling: layout.isScrolling,
+      },
       sampledFrames: sampleTimes.length,
       ocrExecutedFrames,
       dedupSkippedFrames,

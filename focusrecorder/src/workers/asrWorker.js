@@ -1,6 +1,38 @@
 let cachedPipeline = null;
 let cachedKey = null;
 
+function hasDecoderRepetitionLoop(result) {
+  const text = String(result?.text ?? "").trim();
+  const chunks = Array.isArray(result?.chunks) ? result.chunks : [];
+  if (chunks.length >= 4) {
+    let consecutiveDup = 1;
+    let prev = "";
+    for (const ch of chunks) {
+      const norm = String(ch?.text ?? "").toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+      if (norm && norm === prev) {
+        consecutiveDup += 1;
+        if (consecutiveDup >= 4) return true;
+      } else {
+        consecutiveDup = 1;
+        prev = norm;
+      }
+    }
+  }
+  const words = text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 20) {
+    const uniqueRatio = new Set(words).size / words.length;
+    if (uniqueRatio < 0.32) return true;
+    const trigramCounts = new Map();
+    for (let i = 0; i <= words.length - 3; i += 1) {
+      const tri = `${words[i]} ${words[i + 1]} ${words[i + 2]}`;
+      const c = (trigramCounts.get(tri) ?? 0) + 1;
+      if (c >= 4) return true;
+      trigramCounts.set(tri, c);
+    }
+  }
+  return false;
+}
+
 self.addEventListener("message", async (ev) => {
   const { id, type, payload } = ev.data ?? {};
   if (type !== "transcribe") return;
@@ -12,7 +44,7 @@ self.addEventListener("message", async (ev) => {
       origin,
       modelId = "Xenova/whisper-tiny",
       dtype = "q8",
-      numThreads = 1,
+      numThreads = 2,
       chunkLengthS = 28,
       strideLengthS = 4,
     } = payload;
@@ -46,8 +78,34 @@ self.addEventListener("message", async (ev) => {
       loadMs = performance.now() - loadStart;
     }
 
+    const transcribeSlice = async (slicePcm) => {
+      let res = await cachedPipeline(slicePcm, {
+        task: "transcribe",
+        language: "english",
+        return_timestamps: true,
+        chunk_length_s: chunkLengthS,
+        stride_length_s: strideLengthS,
+      });
+      let retried = false;
+      if (hasDecoderRepetitionLoop(res)) {
+        res = await cachedPipeline(slicePcm, {
+          task: "transcribe",
+          language: "english",
+          return_timestamps: true,
+          chunk_length_s: chunkLengthS,
+          stride_length_s: strideLengthS,
+          max_new_tokens: 200,
+          repetition_penalty: 1.22,
+          condition_on_previous_text: false,
+        });
+        retried = true;
+      }
+      return { res, retried };
+    };
+
     const inferStart = performance.now();
     let rawResult;
+    let retriedLoopSegments = 0;
     if (Array.isArray(segments) && segments.length > 0) {
       const mergedChunks = [];
       const textParts = [];
@@ -58,13 +116,8 @@ self.addEventListener("message", async (ev) => {
           type: "progress",
           detail: `Transcribing English speech (${idx + 1}/${segments.length})`,
         });
-        const segResult = await cachedPipeline(seg.pcm, {
-          task: "transcribe",
-          language: "english",
-          return_timestamps: true,
-          chunk_length_s: chunkLengthS,
-          stride_length_s: strideLengthS,
-        });
+        const { res: segResult, retried } = await transcribeSlice(seg.pcm);
+        if (retried) retriedLoopSegments += 1;
         const segText = String(segResult?.text ?? "").trim();
         if (segText) textParts.push(segText);
         const segChunks = Array.isArray(segResult?.chunks) && segResult.chunks.length > 0
@@ -83,13 +136,9 @@ self.addEventListener("message", async (ev) => {
       rawResult = { text: textParts.join(" ").trim(), chunks: mergedChunks };
     } else {
       self.postMessage({ id, type: "progress", detail: "Transcribing English speech locally" });
-      rawResult = await cachedPipeline(pcm, {
-        task: "transcribe",
-        language: "english",
-        return_timestamps: true,
-        chunk_length_s: chunkLengthS,
-        stride_length_s: strideLengthS,
-      });
+      const { res, retried } = await transcribeSlice(pcm);
+      rawResult = res;
+      if (retried) retriedLoopSegments = 1;
     }
     const inferMs = performance.now() - inferStart;
 
@@ -97,6 +146,7 @@ self.addEventListener("message", async (ev) => {
       id,
       type: "result",
       rawResult,
+      retriedLoopSegments,
       loadMs,
       inferMs,
     });

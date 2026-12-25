@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { getAiNotes, deleteAiNotes } from "../services/db";
+import { loadSettings, saveSettings } from "../services/settings";
 import { aiScheduler } from "../services/ai/aiScheduler";
 import {
   generateAiNotesForRecording,
@@ -107,6 +108,12 @@ export default function AiNotesPanel({
   const [progress, setProgress] = useState({ pct: 0, stage: "", detail: "" });
   const [runError, setRunError] = useState(null);
   const [runNotice, setRunNotice] = useState(null);
+  const [regionMode, setRegionMode] = useState(() => loadSettings().aiOcrRegionMode ?? "auto");
+  const [customRegion, setCustomRegion] = useState(() => loadSettings().aiOcrCustomRegion ?? null);
+  const [pickingRegion, setPickingRegion] = useState(false);
+  const [dragBox, setDragBox] = useState(null);
+  const regionImgRef = useRef(null);
+  const [regionSnapshotUrl, setRegionSnapshotUrl] = useState(null);
   const [schedulerState, setSchedulerState] = useState(() => aiScheduler.getState());
   const abortRef = useRef(null);
 
@@ -170,6 +177,8 @@ export default function AiNotesPanel({
         blob: sourceBlob,
         clips,
         knownDurationSec: duration || 0,
+        regionMode,
+        customRegion,
         signal: controller.signal,
         onProgress: (ev) => {
           setProgress({
@@ -234,6 +243,46 @@ export default function AiNotesPanel({
     a.click();
     setTimeout(() => URL.revokeObjectURL(dlUrl), 10000);
     setRunNotice("Downloaded Markdown notes.");
+  };
+
+  const handleRegionModeChange = (mode) => {
+    setRegionMode(mode);
+    const cur = loadSettings();
+    saveSettings({ ...cur, aiOcrRegionMode: mode });
+    if (mode !== "custom") {
+      setPickingRegion(false);
+    }
+  };
+
+  const openRegionPicker = async () => {
+    if (!sourceBlob) return;
+    const objUrl = URL.createObjectURL(sourceBlob);
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = "auto";
+    v.src = objUrl;
+    try {
+      await new Promise((res, rej) => {
+        v.addEventListener("loadeddata", res, { once: true });
+        v.addEventListener("error", rej, { once: true });
+        v.load();
+      });
+      const target = Math.min(Math.max(0, currentEditedTime || 0), Math.max(0, (v.duration || 1) - 0.1));
+      if (Math.abs(v.currentTime - target) > 0.05) {
+        await new Promise((res) => { v.addEventListener("seeked", res, { once: true }); v.currentTime = target; });
+      }
+      const c = document.createElement("canvas");
+      c.width = v.videoWidth || 640;
+      c.height = v.videoHeight || 360;
+      c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+      setRegionSnapshotUrl(c.toDataURL("image/jpeg", 0.75));
+      setPickingRegion(true);
+    } catch {
+      setRunNotice("Could not capture a frame preview for custom focus selection.");
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
   };
 
   const handleClearNotes = async () => {
@@ -327,6 +376,92 @@ export default function AiNotesPanel({
         )}
       </div>
 
+      <div className="ai-region-bar" style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap", fontSize: "0.78rem", marginBottom: "0.4rem" }}>
+        <label htmlFor="ai-ocr-region-select" style={{ opacity: 0.8 }}>Screen Region:</label>
+        <select
+          id="ai-ocr-region-select"
+          value={regionMode}
+          disabled={isRunning}
+          onChange={(e) => handleRegionModeChange(e.target.value)}
+          style={{ fontSize: "0.78rem", padding: "0.18rem 0.35rem", borderRadius: "4px" }}
+        >
+          <option value="auto">Auto Content (Recommended)</option>
+          <option value="center">Center Column</option>
+          <option value="full">Full Screen</option>
+          <option value="custom">Custom Area{customRegion ? " ✓" : ""}</option>
+        </select>
+        {regionMode === "custom" && (
+          <button
+            type="button"
+            className="ai-secondary-btn"
+            onClick={openRegionPicker}
+            disabled={!sourceBlob || isRunning}
+          >
+            📐 {pickingRegion ? "Repick" : "Select Area"}
+          </button>
+        )}
+      </div>
+
+      {pickingRegion && regionSnapshotUrl && (
+        <div className="ai-region-picker" style={{ marginBottom: "0.5rem", border: "1px solid var(--border-color, #334155)", borderRadius: "6px", padding: "0.4rem" }}>
+          <div style={{ fontSize: "0.74rem", marginBottom: "0.25rem", opacity: 0.85 }}>
+            Drag across the main text/code area you want OCR to focus on:
+          </div>
+          <div
+            ref={regionImgRef}
+            style={{ position: "relative", userSelect: "none", cursor: "crosshair" }}
+            onMouseDown={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const xPct = (e.clientX - rect.left) / rect.width;
+              const yPct = (e.clientY - rect.top) / rect.height;
+              setDragBox({ startX: xPct, startY: yPct, xPct, yPct, wPct: 0, hPct: 0 });
+            }}
+            onMouseMove={(e) => {
+              if (!dragBox) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const curX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              const curY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+              const xPct = Math.min(dragBox.startX, curX);
+              const yPct = Math.min(dragBox.startY, curY);
+              const wPct = Math.abs(curX - dragBox.startX);
+              const hPct = Math.abs(curY - dragBox.startY);
+              setDragBox((prev) => ({ ...prev, xPct, yPct, wPct, hPct }));
+            }}
+            onMouseUp={() => {
+              if (dragBox && dragBox.wPct >= 0.08 && dragBox.hPct >= 0.08) {
+                const nextReg = {
+                  xPct: +dragBox.xPct.toFixed(3),
+                  yPct: +dragBox.yPct.toFixed(3),
+                  wPct: +dragBox.wPct.toFixed(3),
+                  hPct: +dragBox.hPct.toFixed(3),
+                };
+                setCustomRegion(nextReg);
+                const cur = loadSettings();
+                saveSettings({ ...cur, aiOcrRegionMode: "custom", aiOcrCustomRegion: nextReg });
+                setPickingRegion(false);
+              }
+              setDragBox(null);
+            }}
+          >
+            <img src={regionSnapshotUrl} alt="Select OCR focus region" style={{ width: "100%", display: "block", borderRadius: "4px" }} draggable={false} />
+            {(dragBox || customRegion) && (
+              <div
+                style={{
+                  position: "absolute",
+                  left: `${(dragBox || customRegion).xPct * 100}%`,
+                  top: `${(dragBox || customRegion).yPct * 100}%`,
+                  width: `${(dragBox || customRegion).wPct * 100}%`,
+                  height: `${(dragBox || customRegion).hPct * 100}%`,
+                  border: "2px solid #38bdf8",
+                  background: "rgba(56, 189, 248, 0.16)",
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
       {blockedReason && <div className="ai-status-banner warn">{blockedReason}</div>}
 
       {isRunning && (
@@ -364,6 +499,10 @@ export default function AiNotesPanel({
       )}
 
       {runNotice && !isRunning && <div className="ai-status-banner info">{runNotice}</div>}
+
+      {aiRecord?.asr?.uncertainLanguageNotice && !isRunning && (
+        <div className="ai-status-banner warn">{aiRecord.asr.uncertainLanguageNotice}</div>
+      )}
 
       {loadingDb ? (
         <div className="panel-placeholder">
@@ -479,6 +618,7 @@ export default function AiNotesPanel({
                         )}
                       </div>
                       <div className="ai-card-heading">{sec.heading || `Topic ${sIdx + 1}`}</div>
+                      {sec.overview && <p className="ai-card-text">{sec.overview}</p>}
 
                       {sec.definitions?.length > 0 && (
                         <div className="ai-group">
@@ -490,6 +630,38 @@ export default function AiNotesPanel({
                                   <TimestampChip item={d} clips={clips} onSeekTimestamp={onSeekTimestamp} />
                                 )}{" "}
                                 {d.text || d}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {sec.importantInstructions?.length > 0 && (
+                        <div className="ai-group">
+                          <span className="ai-group-label">Important Instructions</span>
+                          <ul className="ai-bullets">
+                            {sec.importantInstructions.map((inst, i) => (
+                              <li key={i}>
+                                {typeof inst === "object" && inst?.start != null && (
+                                  <TimestampChip item={inst} clips={clips} onSeekTimestamp={onSeekTimestamp} />
+                                )}{" "}
+                                {inst.text || inst}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {sec.decisions?.length > 0 && (
+                        <div className="ai-group">
+                          <span className="ai-group-label">Decisions & Action Items</span>
+                          <ul className="ai-bullets">
+                            {sec.decisions.map((dec, i) => (
+                              <li key={i}>
+                                {typeof dec === "object" && dec?.start != null && (
+                                  <TimestampChip item={dec} clips={clips} onSeekTimestamp={onSeekTimestamp} />
+                                )}{" "}
+                                {dec.text || dec}
                               </li>
                             ))}
                           </ul>
@@ -621,6 +793,16 @@ export default function AiNotesPanel({
               </div>
             )}
           </div>
+          <details className="ai-diagnostics" style={{ fontSize: "0.74rem", opacity: 0.78, marginTop: "0.45rem" }}>
+            <summary style={{ cursor: "pointer" }}>Processing details</summary>
+            <div style={{ paddingTop: "0.25rem", lineHeight: 1.5 }}>
+              <div>ASR: {aiRecord.modelVersions?.asr} · load {Math.round(aiRecord.timings?.asrLoadMs || 0)} ms, infer {Math.round(aiRecord.timings?.asrInferMs || 0)} ms</div>
+              <div>OCR: {aiRecord.ocr?.ocrExecutedFrames ?? 0}/{aiRecord.ocr?.sampledFrames ?? 0} frames · scan {Math.round(aiRecord.timings?.ocrScanMs || 0)} ms, infer {Math.round(aiRecord.timings?.ocrInferMs || 0)} ms</div>
+              {aiRecord.ocr?.layout?.roi && (
+                <div>Region ({aiRecord.ocr.layout.regionMode}): {aiRecord.ocr.layout.roi.w}×{aiRecord.ocr.layout.roi.h}{aiRecord.ocr.layout.pipMask ? ` · masked ${aiRecord.ocr.layout.pipMask.name} PiP` : ""}</div>
+              )}
+            </div>
+          </details>
         </>
       )}
 

@@ -160,6 +160,8 @@ export async function generateAiNotesForRecording({
   clips = null,
   knownDurationSec = 0,
   sampleIntervalSec = null,
+  regionMode = null,
+  customRegion = null,
   onProgress = null,
   signal = null,
 }) {
@@ -168,8 +170,10 @@ export async function generateAiNotesForRecording({
 
   const settings = loadSettings();
   const modelId = DEFAULT_SETTINGS.aiAsrModel;
-  const numThreads = settings.aiAsrThreads === 2 ? 2 : 1;
+  const numThreads = settings.aiAsrThreads === 1 ? 1 : 2;
   const smallTextBoost = Boolean(settings.aiOcrSmallTextBoost);
+  const ocrRegionMode = regionMode ?? settings.aiOcrRegionMode ?? "auto";
+  const ocrCustomRegion = customRegion !== undefined ? customRegion : (settings.aiOcrCustomRegion ?? null);
   const origin = window.location.origin;
 
   const outcome = await aiScheduler.enqueue(
@@ -222,7 +226,11 @@ export async function generateAiNotesForRecording({
             workerRes.rawResult,
             decoded.durationSec,
             activity,
-            { pcm: decoded.pcm, sampleRate: 16000 }
+            {
+              pcm: decoded.pcm,
+              sampleRate: 16000,
+              retriedLoopSegments: workerRes.retriedLoopSegments ?? 0,
+            }
           );
           return {
             ...sanitized,
@@ -241,6 +249,8 @@ export async function generateAiNotesForRecording({
             origin,
             knownDurationSec,
             smallTextBoost,
+            regionMode: ocrRegionMode,
+            customRegion: ocrCustomRegion,
             sampleIntervalSec,
             signal: stageSignal,
             registerCleanup,
@@ -272,6 +282,7 @@ export async function generateAiNotesForRecording({
             ocrSegments: ocr.segments ?? [],
           };
 
+          const tSynth0 = performance.now();
           const summary = summarizeExtractive(timelineInput, { domain: "auto", clips });
           const automaticNotes = generateStructuredNotes(timelineInput, { domain: "auto", clips });
           const multimodalNotes = generateTimestampedMultimodalNotes(timelineInput, {
@@ -279,6 +290,7 @@ export async function generateAiNotesForRecording({
             clips,
             maxMergeSpanSec: 120,
           });
+          const synthMs = performance.now() - tSynth0;
 
           const aiNotesPayload = {
             schemaVersion: 2,
@@ -286,16 +298,25 @@ export async function generateAiNotesForRecording({
             language: "english",
             modelVersions: {
               asr: `${modelId} (q8, ${numThreads}t)`,
-              ocr: "tesseract.js@5.1.1 (eng)",
+              ocr: "tesseract.js@5.1.1 (eng, layout-aware)",
               summary: "extractive-mmr",
-              notes: "notes-engine-v1",
-              multimodal: "multimodal-v1",
+              notes: "notes-engine-v2",
+              multimodal: "multimodal-v2",
             },
             durationSec,
+            timings: {
+              asrLoadMs: Math.round(asr.loadMs ?? 0),
+              asrInferMs: Math.round(asr.inferMs ?? 0),
+              ocrInitMs: Math.round(ocr.workerInitMs ?? 0),
+              ocrScanMs: Math.round(ocr.scanMs ?? 0),
+              ocrInferMs: Math.round(ocr.inferMs ?? 0),
+              synthMs: Math.round(synthMs),
+            },
             asr: {
               text: asr.text ?? "",
               chunks: asr.chunks ?? [],
               guardStats: asr.guardStats ?? null,
+              uncertainLanguageNotice: asr.uncertainLanguageNotice ?? null,
               noAudio: Boolean(asr.noAudio),
               silent: Boolean(asr.silent),
               loadMs: asr.loadMs ?? 0,
@@ -305,6 +326,7 @@ export async function generateAiNotesForRecording({
               sampledFrames: ocr.sampledFrames ?? 0,
               ocrExecutedFrames: ocr.ocrExecutedFrames ?? 0,
               dedupSkipRate: ocr.dedupSkipRate ?? 0,
+              layout: ocr.layout ?? null,
               segments: ocr.segments ?? [],
               combinedText: ocr.combinedText ?? "",
             },

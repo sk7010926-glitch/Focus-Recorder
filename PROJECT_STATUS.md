@@ -35,5 +35,20 @@
 ## 3. Remaining Limitations & Roadmap
 
 1. **Chrome-First Verification Scope:** Desktop **Google Chrome** and **Playwright Chromium (`v1243`)** are verified end-to-end; **Microsoft Edge** (blocked launching headless in the restricted Windows sandbox), **Mozilla Firefox**, and **Apple Safari** await manual cross-browser checks outside sandbox limits.
-2. **Excluded AI Capabilities (Post-V1 Roadmap):** Real-time Live Transcription (`NO-GO`), Tamil & mixed-language ASR (`NO-GO`), and local generative LLM summarization (`NO-GO`) stay disabled until candidate models satisfy all accuracy, latency, and `<= 2 GB` RAM gates without cloud APIs.
-3. **MP4 Export & Recovery:** Legacy WebM → MP4 conversion (`mp4Converter.js`) loads `@ffmpeg/core@0.12.6` from `unpkg.com` on demand with bounded timeouts, worker reset on stall/failure, immediate hardware stream teardown, IndexedDB pre-conversion safeguarding, and automatic playable WebM fallback if MP4 finalization fails or times out; all AI features execute 100% same-origin with zero external requests.
+2. **Excluded AI Capabilities (Post-V1 Roadmap):** Real-time Live Transcription (`NO-GO`), Tamil & mixed-language ASR (`NO-GO`), and local generative LLM summarization (`NO-GO`) stay disabled until candidate models satisfy all accuracy, latency, and `<= 2 GB` RAM gates without cloud APIs. On code-switched Tanglish/non-English audio, English-only ASR displays an explicit uncertainty notice rather than fabricating unsupported speech.
+3. **Model Size, Latency & Hardware Trade-off:** `Xenova/whisper-base (q8)` (`2,313.80–2,453.89 MB` Chrome WorkingSet with loaded `1080p` video) exceeds the `2 GB` gate, so production retains `Xenova/whisper-tiny (q8, 2t)` (`<= 1,822.14 MB` peak WorkingSet). Standard 40s `1080p` recordings complete in `23.27 s`, while continuous-scrolling `1080p` Tanglish recordings with live PiP (`focusrecorder-1798179924004.mp4`) complete in `44.40 s` cold / `48.94 s` warm (reduced from `128.72 s`).
+4. **MP4 Export & Recovery:** Legacy WebM → MP4 conversion (`mp4Converter.js`) loads `@ffmpeg/core@0.12.6` from `unpkg.com` on demand with bounded timeouts, worker reset on stall/failure, immediate hardware stream teardown, IndexedDB pre-conversion safeguarding, and automatic playable WebM fallback if MP4 finalization fails or times out; all AI features execute 100% same-origin with zero external requests.
+
+---
+
+## 4. V1.1 Quality & Performance Improvements (Post-`da84b60`)
+
+Measured on `Intel Core i5-12450H`, `16 GB RAM`, `Windows 11`, Chromium, and `1080p` local media:
+
+| Area | Measured Result |
+| --- | --- |
+| **43s User Regression (`focusrecorder-1798179924004.mp4`)** | Total runtime reduced **`128.72 s` → `44.40 s`** cold (`-65.5%`); layout-aware ROI + stationary PiP masking removed Chrome tabs/URLs/sidebar chrome/PiP edges; preserved 4-space indented Python `for i in range(5):\n    print(i)`; eliminated solitary `)`/`]`/partial-cut bogus code blocks; surfaces code-switched language warning cleanly |
+| **English ASR & Guards** | `90.72%–93.81%` (`6.19%–9.28%` WER) on clear English human speech; `91.43%–91.67%` preserving genuine repeated speech (`english-2`, `english-3`); **`0`** hallucinated words on silent 6s screen recording |
+| **Clear-Screen OCR** | **`99.46%–100.00%`** character accuracy (`code-dark` `100%`, `code-light` `99.46%`, `slides` `100%`, `document` `100%`, `small-12px` `100%`); custom focus-region drag selector + Settings persistence (`auto` / `center` / `full` / `custom`) |
+| **Standard & 10-Min Stress Runs** | 38–40s `1080p` E2E pipeline: **`23.27 s`** (`1,822.14 MB` peak WS); 610s (`10m10s`) lecture stress test: **`71.43 s`** (`97.4%` OCR skip rate, **`1,624.92 MB`** peak Chrome WS, `0` external requests) |
+| **Regression Suites** | `npm run lint` passed; `npm run build` passed (`81.20 MiB` SHA-256 staged AI assets); `scripts/ai-unit.test.mjs` passed (all 8 sections); **48/48** Playwright E2E tests passed across 12 UI specs |
