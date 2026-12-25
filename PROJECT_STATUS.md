@@ -1,44 +1,64 @@
 # FocusRecorder AI — Project Status
 
 **Branch:** `feature/ai-transcription-poc`  
-**Current Phase Completed:** Phase 6A (Pre-Integration Readiness & Blocker Resolution)  
-**Overall Readiness:** **GO to Scoped Phase 6B Production Integration** for 5 post-recording English AI features; **Live Transcription remains NO-GO**; production source (`focusrecorder/`) remains **unchanged**.
+**Current Phase Completed:** Phase 8A (Release Preparation & Reproducibility Hardening)  
+**Final Release Readiness:** **CONDITIONAL GO (Chrome-First Release Candidate Ready)** — Production dependencies and dev tooling have **0 known vulnerabilities** (`npm audit`), reproducible SHA-256 verified AI asset staging passes from a clean checkout (`15` binaries, `81.20 MiB`), and all quality, offline privacy, CSP, and `<= 2 GB` Chrome memory gates pass. Release scope is Chrome-first pending manual non-Chromium browser checks; Live Transcription, Tamil ASR, and local generative LLMs remain excluded.
 
 ---
 
-## 1. Phase & Feature Status Summary
+## 1. Phase & Feature Matrix
 
-| Phase / Feature | Decision | Verified Configuration / Scope | Report |
+| Phase / Feature | Gate / Decision | Verified Configuration & Evidence | Reference |
 | --- | --- | --- | --- |
-| **Phase 0: Baseline Feasibility** | **GO (PoC)** | Isolated browser-local WebGPU/WASM feasibility harness under `poc/transcription/` | [docs/transcription-poc.md](docs/transcription-poc.md) |
-| **Phase 1A: Recorded Transcription (English)** | **CONDITIONAL GO** | `Xenova/whisper-base` (`q8`, WASM `30/5` chunking, dedicated Web Worker + `worker.terminate()`); Tamil/Mixed deferred (**NO-GO**, `73%–129%` WER) | [docs/phase1a-approval-report.md](docs/phase1a-approval-report.md) |
-| **Phase 1B: Live Transcription** | **NO-GO** *(Roadmap)* | Fails `<= 2 GB` memory gate during concurrent `1080p` `MediaRecorder` capture (`2,647–3,686 MB` renderer WS on `Base q8`, `2,147–2,289 MB` renderer WS + loop regression on `Tiny q8`) | [docs/phase1b-live-transcription-report.md](docs/phase1b-live-transcription-report.md) |
-| **Phase 2: Settled-Frame OCR** | **CONDITIONAL GO** | `Tesseract.js 5.1.1` + `32x18` luma dedup (`89.47%` skip on E2E) + dark inversion + guarded contrast stretch + opt-in `2x` small-text upscale | [docs/phase2-ocr-report.md](docs/phase2-ocr-report.md) |
-| **Phase 3: AI Summary** | **CONDITIONAL GO** | Deterministic `extractive-mmr` (`0 MB` extra model weights, `0%` hallucinations); local generative LLMs (`flan-t5-small`, `distilbart-cnn-6-6`, `Qwen2.5-0.5B-Instruct`, `SmolLM2-360M-Instruct`) are **NO-GO** | [docs/phase3-summarization-report.md](docs/phase3-summarization-report.md) |
-| **Phase 4: Automatic Notes** | **GO** | Hierarchical topics, definitions, key points, examples, syntax-preserved code snippets, bounded dedup (`<= 120 s`), verified on blind unseen holdouts & edge cases | [docs/phase4-automatic-notes-report.md](docs/phase4-automatic-notes-report.md) |
-| **Phase 5: Timestamp-Based Multimodal Notes** | **GO** | Delayed/overlapping speech ↔ visual alignment, numeric/OCR conflict detection, provenance labels, cut-seam `timeline-mapper.mjs` fix (`0.000 s` `<video>` seek error) | [docs/phase5-multimodal-notes-report.md](docs/phase5-multimodal-notes-report.md) |
-| **Phase 6A: Pre-Integration Readiness** | **GO to Scoped Phase 6B** | `AiWorkloadScheduler` (`maxConcurrentHeavy = 1` + `worker.terminate()`), `115.58 MiB` offline same-origin asset staging, strict `'self'` CSP, full offline E2E pass (`14.75–27.03 s`), cancellation & fault recovery | [docs/phase6a-readiness-report.md](docs/phase6a-readiness-report.md) |
-| **Phase 6B: Production Integration** | **NOT STARTED** | Scoped implementation in `focusrecorder/` ready to begin next | [docs/phase6a-readiness-report.md](docs/phase6a-readiness-report.md) |
+| **Phase 0–1A: Recorded English Transcription** | **CONDITIONAL GO** *(Shipped)* | `Xenova/whisper-tiny` (`q8`, `1t`, dedicated Worker + `.terminate()`); `11.34%` WER short / `11.36%` long (`202s`); `<= 1,905 MB` Chrome peak WS (`<= 2 GB`) | [docs/phase1a-approval-report.md](docs/phase1a-approval-report.md) |
+| **Phase 1B: Live Transcription** | **NO-GO** *(Disabled / Roadmap)* | Disabled in Settings (`Disabled (Roadmap)`); fails `<= 2 GB` concurrent `1080p` capture gate | [docs/phase1b-live-transcription-report.md](docs/phase1b-live-transcription-report.md) |
+| **Phase 2: Settled-Frame OCR** | **CONDITIONAL GO** *(Shipped)* | `Tesseract.js 5.1.1`, `32x18` luma dedup (`84.62%`–`95.06%` skip), dark inversion, guarded stretch, opt-in `2x` small-text boost | [docs/phase2-ocr-report.md](docs/phase2-ocr-report.md) |
+| **Phase 3: AI Summary** | **CONDITIONAL GO** *(Shipped)* | Deterministic `extractive-mmr` (`0 MB` extra weights, `0%` hallucinations); generative LLMs remain **NO-GO** | [docs/phase3-summarization-report.md](docs/phase3-summarization-report.md) |
+| **Phase 4: Automatic Notes** | **GO** *(Shipped)* | Hierarchical topics, definitions, key points, examples, syntax-preserved code snippets, bounded `<= 120 s` merges | [docs/phase4-automatic-notes-report.md](docs/phase4-automatic-notes-report.md) |
+| **Phase 5: Timestamp-Based Multimodal Notes** | **GO** *(Shipped)* | Delayed speech ↔ visual alignment, modality conflicts, provenance badges, fixed Editor cut-seam seek (`timelineMapper.js`) | [docs/phase5-multimodal-notes-report.md](docs/phase5-multimodal-notes-report.md) |
+| **Phase 6A–6C: Production Integration & Polish** | **GO** *(Completed)* | IndexedDB v2 (`ai_notes` + cascade delete), `aiScheduler`, capture/export busy locks, Light/Dark UI polish, **45/45 Playwright E2E** | [docs/phase6b-integration-report.md](docs/phase6b-integration-report.md) |
+| **Phase 7–8A: Release Validation & Preparation** | **CONDITIONAL GO** *(Completed)* | `npm audit`: **`0` vulnerabilities**; clean-checkout SHA-256 staging `15/15` (`81.20 MiB`); `eslint` `0` errors; `vite 8.4.6` build `814 ms`; post-update `navigation`/`workflows`/`ai-integration` 7/7 + built offline E2E **`20.65 s` / `1,638.59 MB` peak Chrome WS (`0` CSP/ext errors)** | This status file |
 
 ---
 
-## 2. Unresolved Blockers & Known Caveats
+## 2. Supported Scope, Browser Matrix & Excluded AI Features
 
-1. **Live Transcription (`NO-GO`):** Concurrent `1080p` `30 fps` `MediaRecorder` capture (`1,316.8 MB` renderer WorkingSet / `1,940.2 MB` total) leaves `< 700 MB` under the `2 GB` gate, while Whisper WASM pads every inference window to `30 s`. Retained on post-MVP roadmap pending lighter local streaming models that meet all Phase 1B gates without cloud streaming.
-2. **Tamil & Mixed Tamil-English ASR (`NO-GO`):** Whisper Base/Tiny failed accuracy/hallucination gates (`73%–129%` WER); deferred beyond the English-first Phase 6B scope.
-3. **Local Generative Summarization (`NO-GO`):** Small browser ONNX generative models remain excluded due to latency/memory/faithfulness tradeoffs; Phase 6B ships `extractive-mmr` only.
-4. **Low-RAM Margin During Whisper Peak:** Sequential `AiWorkloadScheduler` keeps Tesseract + Notes under `1.0 GB` total WS and Whisper renderer WS at `1,742.51 MB` (`< 2 GB`), but whole-process Chrome peaked briefly at `2,112.55 MB` WS (`1,891.13 MB` Private) on 4 WASM threads. Phase 6B should expose a low-RAM Settings fallback (`Xenova/whisper-tiny q8` at `41.60 MiB` or `numThreads: 2`).
-5. **Production Cut-Seam Bug Pending Port (`focusrecorder/src/pages/Editor.jsx`):** Production `editedTimeToOriginalTime()` and `findActiveSegmentAtEditedTime()` still use closed seam bounds (`<= currentEdited + dur`) until Phase 6B ports `poc/multimodal-notes/timeline-mapper.mjs`.
-6. **Pre-existing ESLint Baseline:** `npm --prefix focusrecorder run lint` currently reports `22` pre-existing errors and `1` warning (`useRecorder.js`, `Editor.jsx`, `Settings.jsx`, `videoExport.js`). Production code has not been touched yet (`git diff --stat focusrecorder/` is empty).
+- **Supported Browsers (Chrome-First):** Verified on **Google Chrome** and **Playwright Chromium (`v1243`)** with `crossOriginIsolated: true` (`SharedArrayBuffer`, COOP/COEP, Web Workers, IndexedDB v2, CacheStorage).
+- **Unverified Browsers:** **Microsoft Edge** (blocked from launching headless inside the restricted Windows sandbox due to Crashpad/USB access limits), **Mozilla Firefox**, and **Apple Safari** are **unverified locally** — run manual smoke tests before announcing multi-browser support.
+- **Excluded AI Features (Retained on Roadmap):** Live real-time transcription (`NO-GO`), Tamil & mixed-language ASR (`NO-GO`), and local generative LLM summarization (`NO-GO`).
 
 ---
 
-## 3. Next Steps: Scoped Phase 6B Production Integration
+## 3. Dependency Audit & Security Verification
 
-Detailed architecture and acceptance gates are documented in [docs/phase6a-readiness-report.md](docs/phase6a-readiness-report.md):
+- Ran `npm --prefix focusrecorder audit fix` (compatible non-forced semver updates only, including `react-router-dom 7.18.1 → 7.18.8`, `vite 8.1.5 → 8.4.6`, `eslint 10.7.0 → 10.17.0`, `electron 44.4.1 → 44.13.3`, `concurrently`, `axios`, `cross-spawn`, `shell-quote`).
+- Post-update **`npm --prefix focusrecorder audit --omit=dev`**, **`npm --prefix focusrecorder audit`**, and **`npm audit`** all report **`found 0 vulnerabilities`**.
+- Note: FocusRecorder runs strictly as a client-side static SPA (`BrowserRouter`, IndexedDB, Web Workers); no SSR/RSC runtime server endpoints exist.
 
-1. **Same-Origin Dependencies & CSP:** Bundle `tesseract.js@5.1.1` / `@huggingface/transformers@3.8.1` workers with same-origin assets (`CORP: same-origin`, COOP/COEP, strict `'self' 'wasm-unsafe-eval' blob:` CSP) and cache-on-demand / optional `whisper-base` (`q8`) + `whisper-tiny` (`q8`) fallback.
-2. **IndexedDB Schema v2 (`focusrecorder/src/services/db.js`):** Add separate `ai_notes` object store (`keyPath: "recordingId"`) with cascade delete inside `deleteRecording()` to avoid re-serializing large video blobs.
-3. **Shared Scheduler & Lifecycle Guards (`aiScheduler.js`, `asrWorker.js`, `ocrWorker.js`):** Enforce `maxConcurrentHeavy = 1`, explicit `worker.terminate()` between heavy stages, `AbortController` cancellation, partial result preservation, and capture/export exclusion (`useRecorder.js`, `mp4Converter.js`, `videoExport.js`).
-4. **Editor Cut-Seam Fix & Side Drawer UI (`Editor.jsx`, `Library.jsx`, `Settings.jsx`):** Port `timeline-mapper.mjs`, add **AI Notes & Transcript** drawer tabs (`Multimodal Notes`, `Automatic Notes`, `AI Summary`, `Full Transcript & OCR`), clickable timestamp seeking, and provenance badges.
-5. **Phase 6B E2E Regression Suite:** Verify recording, trim/split/delete, MP4 export, offline AI execution, cancellation, fault recovery, zero external requests, clean Vite build, and zero new ESLint issues.
+---
+
+## 4. Reproducible Asset Distribution, Git Tracking & Vercel Deployment
+
+- **Git Tracking (Clean Repository):**
+  - `.gitignore` excludes downloaded binary trees (`focusrecorder/public/ai-assets/models/`, `tesseract/`, `transformers/`) while keeping [THIRD_PARTY_NOTICES.txt](focusrecorder/public/ai-assets/THIRD_PARTY_NOTICES.txt) and [stage-ai-assets.mjs](focusrecorder/scripts/stage-ai-assets.mjs) tracked in Git.
+- **Reproducible Build & Checksum Verification:**
+  - `focusrecorder/package.json` configures `"prebuild": "node scripts/stage-ai-assets.mjs"` (`stage:ai-assets`).
+  - Every asset carries a pinned URL, exact byte size, Apache-2.0/MIT attribution, and SHA-256 checksum (`15` binaries totaling `81.20 MiB`; largest single file `decoder_model_merged_quantized.onnx` is `29.30 MiB < 100 MiB` Vercel per-file ceiling).
+  - Local offline builds verify all 15 existing files via SHA-256 in `< 1 s`; clean checkouts automatically fetch and SHA-256-verify them before `vite build`.
+- **Vercel Deployment Configuration:**
+  - Root Directory: `focusrecorder`
+  - Install Command: `npm ci`
+  - Build Command: `npm run build` *(executes `prebuild` → `vite build`)*
+  - Output Directory: `dist`
+  - [focusrecorder/vercel.json](focusrecorder/vercel.json) enforces `COOP: same-origin`, `COEP: require-corp`, `CORP: same-origin`, strict `Content-Security-Policy` (`default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https://unpkg.com; ...`), immutable `/ai-assets/(.*)` caching (`max-age=31536000`), and SPA rewrites excluding `/assets/` and `/ai-assets/`.
+  - *Existing non-AI export note:* On-demand `.mp4` conversion in `mp4Converter.js` fetches `@ffmpeg/core@0.12.6` from `https://unpkg.com` at runtime when triggered online; all AI features require **0 external requests**.
+
+---
+
+## 5. Rollback Instructions
+
+1. **Full Production Code Rollback (Zero User Data Loss):**
+   - Because IndexedDB v2 adds `ai_notes` separately without altering `recordings` payloads or video `Blob`s, rolling back the Git deployment/branch to pre-Phase-6B (`eb92dcc` for Phase 6A PoCs-only or prior production commit) or toggling off `✨ AI Notes` tab in [Editor.jsx](focusrecorder/src/pages/Editor.jsx) leaves all user recordings, trimming, and exports intact.
+   - Users stay protected from IndexedDB `VersionError` on rollback only if `DB` version stays `>= 2` (do not downgrade `VERSION` from `2` to `1` on existing client databases; keeping `db.js` at `VERSION = 2` or bumping to `3` while removing the Editor UI panel is safe).
+2. **Feature-Only Instant Mitigation:**
+   - Remove the `✨ AI Notes` tab button in `Editor.jsx` and redeploy — removes all user-facing AI triggers in one line while preserving v2 DB forward-compatibility.
