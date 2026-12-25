@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "prebuild": "node scripts/stage-ai-assets.mjs",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "stage:ai-assets": "node scripts/stage-ai-assets.mjs"
   },
   "dependencies": {
     "@ffmpeg/ffmpeg": "^0.12.15",

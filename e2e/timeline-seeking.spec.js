@@ -49,10 +49,9 @@ async function seedPlayableRecording(page, durationSec = 4) {
 
     const DB_NAME = 'focusrecorder';
     const STORE = 'recordings';
-    const VERSION = 1;
 
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, VERSION);
+      const req = indexedDB.open(DB_NAME);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
         if (!db.objectStoreNames.contains(STORE)) {
@@ -328,7 +327,11 @@ test.describe('Video Playback & Timeline Seeking Suite', () => {
     const playBtn = page.locator('.pb-btn.primary');
     await playBtn.click();
 
-    // Wait 1.5s
+    // Wait until video decoder actually starts advancing, then sample 1.5s of playback
+    await page.waitForFunction(() => {
+      const v = document.querySelector('.editor-preview video');
+      return v && !v.paused && v.currentTime > 0.05;
+    });
     await page.waitForTimeout(1500);
 
     // Time display should have advanced past 00:00

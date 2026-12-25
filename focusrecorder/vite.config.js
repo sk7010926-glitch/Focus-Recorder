@@ -1,23 +1,49 @@
-import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+const STRICT_BUILD_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval' blob:",
+  "worker-src 'self' blob:",
+  "connect-src 'self' blob: data: https://unpkg.com",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+].join("; ");
+
+function buildCspMetaPlugin() {
+  return {
+    name: "focusrecorder-build-csp",
+    apply: "build",
+    transformIndexHtml(html) {
+      return html.replace(
+        "<head>",
+        `<head>\n    <meta http-equiv="Content-Security-Policy" content="${STRICT_BUILD_CSP}" />`
+      );
+    },
+  };
+}
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), buildCspMetaPlugin()],
 
-  // Required for FFmpeg.wasm SharedArrayBuffer support (dev server)
+  // Required for FFmpeg.wasm & Whisper WASM SharedArrayBuffer support (dev server)
   server: {
     headers: {
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cross-Origin-Resource-Policy": "same-origin",
     },
   },
 
-  // Preview server also needs the headers for local production testing
+  // Preview server also enforces isolation headers + strict CSP for local production testing
   preview: {
     headers: {
       "Cross-Origin-Opener-Policy": "same-origin",
       "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Security-Policy": STRICT_BUILD_CSP,
     },
   },
 
@@ -37,4 +63,4 @@ export default defineConfig({
       },
     },
   },
-})
+});

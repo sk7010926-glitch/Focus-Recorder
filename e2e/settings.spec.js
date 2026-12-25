@@ -46,13 +46,22 @@ test.describe('Settings Page & Preferences', () => {
     await expect(fpsSelect).toHaveValue('60');
   });
 
-  test('should edit save path text input', async ({ page }) => {
-    const savePathInput = page.locator('.path-input-group input[type="text"]');
-    await savePathInput.fill('C:/Recordings/TestFolder');
-    await expect(savePathInput).toHaveValue('C:/Recordings/TestFolder');
+  test('should show browser downloads storage location and persist AI / quality settings', async ({ page }) => {
+    await expect(
+      page.getByText("Recordings are saved to your browser's default Downloads folder.")
+    ).toBeVisible();
+
+    const qualitySelect = page.locator('.setting-row', { hasText: 'Recording quality' }).locator('select');
+    await qualitySelect.selectOption('720p');
+    await expect(qualitySelect).toHaveValue('720p');
 
     await page.getByRole('button', { name: 'Save Settings' }).click();
     await expect(page.locator('.settings-toast')).toContainText('Settings saved successfully');
+
+    await page.reload();
+    await expect(
+      page.locator('.setting-row', { hasText: 'Recording quality' }).locator('select')
+    ).toHaveValue('720p');
   });
 
   test('should reset settings to defaults when confirmed via dialog', async ({ page }) => {

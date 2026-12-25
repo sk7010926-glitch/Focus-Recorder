@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FocusRecorder Phase 1B — Live Transcription PoC</title>
+  <style>
+    body { font: 15px/1.45 system-ui, sans-serif; max-width: 980px; margin: 1.5rem auto; padding: 0 1rem; color: #111; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin: 0.75rem 0; }
+    button { padding: 0.5rem 0.9rem; cursor: pointer; }
+    select, input { padding: 0.35rem; }
+    textarea, pre { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 13px; }
+    pre { background: #f5f6f8; padding: 0.75rem; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow-y: auto; }
+    .box { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.75rem; margin: 0.75rem 0; }
+    .partial { color: #57606a; font-style: italic; }
+  </style>
+</head>
+<body>
+  <h1>Phase 1B: English-First Live Transcription PoC</h1>
+  <p>Zero-cost, browser-local AudioWorklet + Web Worker inference (<code>crossOriginIsolated</code>: <span id="coi"></span>).</p>
+
+  <div class="box">
+    <div class="row">
+      <label>Model
+        <select id="model">
+          <option value="Xenova/whisper-base">Xenova/whisper-base (q8 WASM)</option>
+          <option value="Xenova/whisper-tiny">Xenova/whisper-tiny (q8 WASM)</option>
+        </select>
+      </label>
+      <label>WASM threads
+        <select id="threads">
+          <option value="4" selected>4</option>
+          <option value="2">2</option>
+          <option value="1">1</option>
+        </select>
+      </label>
+      <label>Partial interval (s) <input id="partialSec" type="number" value="6.5" step="0.5" min="1" max="15" style="width:4.5rem"></label>
+      <label>Silence commit (s) <input id="silenceSec" type="number" value="0.55" step="0.05" min="0.2" max="3" style="width:4.5rem"></label>
+      <label>Max window (s) <input id="maxWinSec" type="number" value="14" step="1" min="6" max="28" style="width:4.5rem"></label>
+    </div>
+    <div class="row">
+      <button id="startMic">Start Microphone</button>
+      <button id="startScreen">Start Screen + System Audio</button>
+      <button id="pauseBtn" disabled>Pause</button>
+      <button id="resumeBtn" disabled>Resume</button>
+      <button id="stopBtn" disabled>Stop &amp; Terminate Worker</button>
+      <button id="downloadBtn" disabled>Download JSON Report</button>
+    </div>
+    <p id="status" role="status">Ready</p>
+  </div>
+
+  <div class="box">
+    <strong>Committed Transcript</strong>
+    <div id="committed" style="min-height:2.5rem; margin:0.4rem 0;"></div>
+    <strong>Provisional (Partial)</strong>
+    <div id="partial" class="partial" style="min-height:1.5rem; margin:0.4rem 0;"></div>
+  </div>
+
+  <h3>Session Report &amp; Telemetry</h3>
+  <pre id="out"></pre>
+
+  <script type="module">
+    import { wer } from '../transcription/metrics.mjs';
+    import { StreamingWindowController } from './streaming-engine.mjs';
+
+    const $ = (id) => document.getElementById(id);
+    $('coi').textContent = String(globalThis.crossOriginIsolated);
+
+    let session = null;
+    let lastReport = null;
+
+    function setStatus(msg) {
+      $('status').textContent = msg;
+    }
+
+    function updateUiButtons(state) {
+      $('startMic').disabled = state !== 'idle';
+      $('startScreen').disabled = state !== 'idle';
+      $('pauseBtn').disabled = state !== 'running';
+      $('resumeBtn').disabled = state !== 'paused';
+      $('stopBtn').disabled = state === 'idle';
+      $('downloadBtn').disabled = !lastReport;
+    }
+
+    async function startLiveCapture({ sourceType, mediaStream = null, referenceText = '', recordCanvas = false, videoWidth = 1920, videoHeight = 1080, fps = 30, numThreads = null, recycleEverySec = 0, onJobResult = null } = {}) {
+      if (session) throw new Error('Session already active');
+      const model = $('model').value;
+      const threads = numThreads ?? (Number($('threads').value) || 4);
+      const partialIntervalSec = Number($('partialSec').value) || 6.5;
+      const commitSilenceSec = Number($('silenceSec').value) || 0.55;
+      const maxWindowSec = Number($('maxWinSec').value) || 14;
+
+      $('committed').textContent = '';
+      $('partial').textContent = '';
+      $('out').textContent = '';
+      setStatus('Initializing stream & Web Worker...');
+
+      let ownedStream = null;
+      let stream = mediaStream;
+      if (!stream) {
+        if (sourceType === 'mic') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          ownedStream = stream;
+        } else if (sourceType === 'screen') {
+          stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          ownedStream = stream;
+        } else {
+          throw new Error('Unsupported capture source');
+        }
+      }
+
+      const audioTracks = stream.getAudioTracks();
+      if (!audioTracks.length) {
+        if (ownedStream) ownedStream.getTracks().forEach((t) => t.stop());
+        const noAudioReport = {
+          date: new Date().toISOString(),
+          sourceType,
+          model,
+          outcome: 'no-audio',
+          reason: 'Capture stream contains no audio track (audio-free screen/media handled gracefully)',
+        };
+        lastReport = noAudioReport;
+        $('out').textContent = JSON.stringify(noAudioReport, null, 2);
+        setStatus('No audio track in capture stream; live transcription skipped');
+        updateUiButtons('idle');
+        return noAudioReport;
+      }
+
+      // Worker initialized below before AudioWorklet & MediaRecorder start
+      let worker = null;
+      const controller = new StreamingWindowController({
+        minPartialSpeechSec: 3.0,
+        partialIntervalSec,
+        maxPartialWindowSec: 10.0,
+        commitSilenceSec,
+        softMaxWindowSec: 8.5,
+        softPauseSec: 0.15,
+        maxWindowSec,
+        maxBufferedFrames: 350,
+        maxPendingJobs: 2,
+      });
+
+      const pendingResolvers = new Map();
+      let jobSeq = 0;
+      let nextRecycleAtSec = recycleEverySec > 0 ? recycleEverySec : Infinity;
+      let recycling = false;
+      let recycleCount = 0;
+
+      const metrics = {
+        date: new Date().toISOString(),
+        sourceType,
+        model,
+        numThreads: threads,
+        crossOriginIsolated: globalThis.crossOriginIsolated,
+        loadMs: null,
+        partialLatenciesMs: [],
+        finalLatenciesMs: [],
+        inferenceRuns: [],
+        heapBeforeMB: performance.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(1) : null,
+        peakHeapMB: performance.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(1) : null,
+        recordingImpact: null,
+      };
+
+      const dispatchNext = () => {
+        if (recycling) return;
+        const job = controller.nextJob();
+        if (!job) return;
+        const id = ++jobSeq;
+        const sentAt = performance.now();
+        pendingResolvers.set(id, { job, sentAt });
+        const pcmCopy = job.pcm.slice();
+        worker.postMessage({ type: 'transcribe', id, kind: job.kind, pcm: pcmCopy }, [pcmCopy.buffer]);
+      };
+
+      const spawnWorker = () => {
+        const w = new Worker('./live-worker.js', { type: 'module' });
+        let readyResolve, readyReject;
+        const readyPromise = new Promise((res, rej) => { readyResolve = res; readyReject = rej; });
+        w.onmessage = async (e) => {
+          const msg = e.data || {};
+          if (msg.type === 'progress') {
+            if (msg.status === 'progress' && msg.total) {
+              const pct = Math.min(100, (100 * msg.loaded) / msg.total).toFixed(0);
+              setStatus(`Downloading ${msg.file || 'model'} ${pct}%`);
+            } else if (msg.status === 'initiate') {
+              setStatus(`Loading ${msg.file || 'model'}...`);
+            }
+            return;
+          }
+          if (msg.type === 'ready') {
+            if (metrics.loadMs === null) metrics.loadMs = msg.loadMs;
+            readyResolve(msg);
+            return;
+          }
+          if (msg.type === 'result') {
+            const entry = pendingResolvers.get(msg.id);
+            pendingResolvers.delete(msg.id);
+            if (entry) {
+              const deliveredAt = performance.now();
+              const wallDelayMs = +(deliveredAt - entry.sentAt).toFixed(1);
+              const winDurSec = Math.max(0.1, entry.job.windowEndSec - entry.job.windowStartSec);
+              const out = controller.completeJob(entry.job, msg.raw, deliveredAt, msg.inferMs);
+              metrics.inferenceRuns.push({
+                kind: entry.job.kind,
+                windowStartSec: entry.job.windowStartSec,
+                windowEndSec: entry.job.windowEndSec,
+                windowDurSec: +winDurSec.toFixed(2),
+                inferMs: msg.inferMs,
+                wallDelayMs,
+                rtf: +(msg.inferMs / 1000 / winDurSec).toFixed(3),
+              });
+              if (entry.job.kind === 'partial') {
+                metrics.partialLatenciesMs.push(wallDelayMs);
+                $('partial').textContent = out.text;
+              } else {
+                metrics.finalLatenciesMs.push(wallDelayMs);
+                $('committed').textContent = out.committedText;
+                $('partial').textContent = '';
+              }
+              if (performance.memory) {
+                const h = +(performance.memory.usedJSHeapSize / 1048576).toFixed(1);
+                if (h > metrics.peakHeapMB) metrics.peakHeapMB = h;
+              }
+              onJobResult?.(out);
+            }
+            if (
+              entry?.job?.kind === 'final' &&
+              entry.job.windowEndSec >= nextRecycleAtSec &&
+              controller.pendingJobs.length === 0 &&
+              !recycling
+            ) {
+              recycling = true;
+              nextRecycleAtSec += recycleEverySec;
+              recycleCount++;
+              const oldW = worker;
+              try {
+                oldW.postMessage({ type: 'dispose' });
+                await new Promise((r) => setTimeout(r, 150));
+                oldW.terminate();
+                const spawned = spawnWorker();
+                worker = spawned.worker;
+                await spawned.readyPromise;
+              } finally {
+                recycling = false;
+              }
+            }
+            dispatchNext();
+            return;
+          }
+          if (msg.type === 'error') {
+            if (metrics.loadMs === null && readyReject) readyReject(new Error(msg.message));
+            const entry = pendingResolvers.get(msg.id);
+            if (entry) {
+              pendingResolvers.delete(msg.id);
+              controller.inFlight = false;
+            }
+            dispatchNext();
+          }
+        };
+        w.onerror = (err) => {
+          if (readyReject) {
+            const detail = err?.message || (err?.filename ? `${err.filename}:${err.lineno}` : 'Worker load/execution error');
+            readyReject(new Error(detail));
+            readyReject = null;
+          }
+        };
+        w.postMessage({ type: 'init', model, numThreads: threads });
+        return { worker: w, readyPromise };
+      };
+
+      const initialWorker = spawnWorker();
+      worker = initialWorker.worker;
+      await initialWorker.readyPromise;
+
+      // Tap a cloned track AFTER Worker/model is ready so cold download never emits silent pre-roll
+      const tappedTrack = audioTracks[0].clone();
+      const tapStream = new MediaStream([tappedTrack]);
+      const audioCtx = new AudioContext();
+      await audioCtx.audioWorklet.addModule('./audio-worklet.js');
+      const sourceNode = audioCtx.createMediaStreamSource(tapStream);
+      const workletNode = new AudioWorkletNode(audioCtx, 'live-pcm-processor', {
+        processorOptions: { targetSampleRate: 16000, frameSamples: 1600 },
+      });
+      const muteGain = audioCtx.createGain();
+      muteGain.gain.value = 0;
+      sourceNode.connect(workletNode);
+      workletNode.connect(muteGain);
+      muteGain.connect(audioCtx.destination);
+
+      let clockGen = 0;
+
+      let recorderState = null;
+      if (recordCanvas) {
+        const canvas = document.createElement('canvas');
+        canvas.width = videoWidth;
+        canvas.height = videoHeight;
+        const ctx2d = canvas.getContext('2d');
+        const canvasStream = canvas.captureStream(fps);
+        const canvasTrack = canvasStream.getVideoTracks()[0];
+        let frameCount = 0;
+        let jankyFrames = 0;
+        let lastFrameAt = performance.now();
+        const recStart = performance.now();
+        const targetIntervalMs = 1000 / fps;
+        // 30 fps interval loop + requestFrame() matching useRecorder.js
+        const drawTimer = setInterval(() => {
+          const now = performance.now();
+          const dt = now - lastFrameAt;
+          if (frameCount > 2 && dt > targetIntervalMs * 2.2) jankyFrames++;
+          lastFrameAt = now;
+          frameCount++;
+          ctx2d.fillStyle = '#141a24';
+          ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+          ctx2d.fillStyle = '#58a6ff';
+          ctx2d.fillRect((frameCount * 16) % (canvas.width - 120), 120, 120, 80);
+          ctx2d.fillStyle = '#ffffff';
+          ctx2d.font = '32px monospace';
+          ctx2d.fillText(`Frame ${frameCount} t=${((now - recStart) / 1000).toFixed(2)}s`, 48, 80);
+          canvasTrack.requestFrame?.();
+        }, targetIntervalMs);
+        const combined = new MediaStream([canvasTrack, ...audioTracks]);
+        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus') ? 'video/webm;codecs=vp8,opus' : 'video/webm';
+        const recorder = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+        const recordedBlobs = [];
+        let recorderErrors = 0;
+        recorder.ondataavailable = (ev) => { if (ev.data?.size) recordedBlobs.push(ev.data); };
+        recorder.onerror = () => { recorderErrors++; };
+        const stoppedPromise = new Promise((res) => { recorder.onstop = res; });
+        recorder.start(1000);
+        recorderState = {
+          stop: async () => {
+            clearInterval(drawTimer);
+            const stopAt = performance.now();
+            if (recorder.state !== 'inactive') {
+              recorder.requestData?.();
+              recorder.stop();
+            }
+            await stoppedPromise;
+            canvasStream.getTracks().forEach((t) => t.stop());
+            const blob = new Blob(recordedBlobs, { type: mime });
+            const elapsedSec = (stopAt - recStart) / 1000;
+            return {
+              mime,
+              recordedBytes: blob.size,
+              elapsedSec: +elapsedSec.toFixed(3),
+              frameCount,
+              avgFps: +(frameCount / Math.max(0.1, elapsedSec)).toFixed(2),
+              jankyFrames,
+              recorderErrors,
+            };
+          },
+        };
+      }
+
+      workletNode.port.onmessage = (ev) => {
+        if (ev.data?.type !== 'frame') return;
+        if (typeof ev.data.gen === 'number' && ev.data.gen !== clockGen) return;
+        const jobs = controller.pushFrame(ev.data);
+        for (const j of jobs) {
+          controller.enqueueJob(j);
+          dispatchNext();
+        }
+      };
+
+      // Also track main-thread responsiveness with a 50ms timer
+      let maxMainLagMs = 0;
+      let lastTick = performance.now();
+      const lagTimer = setInterval(() => {
+        const now = performance.now();
+        const lag = now - lastTick - 50;
+        if (lag > maxMainLagMs) maxMainLagMs = lag;
+        lastTick = now;
+      }, 50);
+
+      const startedAtMs = performance.now();
+      setStatus(`Live transcription active (${model})`);
+      updateUiButtons('running');
+
+      session = {
+        resetClock() {
+          clockGen++;
+          controller.resetWindowOnly();
+          controller.committedChunks = [];
+          controller.committedText = '';
+          controller.lastCommittedEndSec = 0;
+          workletNode.port.postMessage({ type: 'reset', gen: clockGen });
+        },
+        pause() {
+          controller.setPaused(true);
+          workletNode.port.postMessage({ type: 'pause' });
+          setStatus('Paused');
+          updateUiButtons('paused');
+        },
+        resume() {
+          controller.setPaused(false);
+          workletNode.port.postMessage({ type: 'resume' });
+          setStatus(`Live transcription active (${model})`);
+          updateUiButtons('running');
+        },
+        async stop() {
+          if (!session) return null;
+          const activeSession = session;
+          session = null;
+          setStatus('Flushing final audio & cleaning up Worker...');
+
+          workletNode.port.postMessage({ type: 'pause' });
+          const finalFlush = controller.flush();
+          if (finalFlush) {
+            controller.enqueueJob(finalFlush);
+            dispatchNext();
+          }
+          // Wait for any in-flight/queued jobs to settle (max 30s)
+          const waitStart = performance.now();
+          while ((controller.inFlight || controller.pendingJobs.length > 0) && performance.now() - waitStart < 30000) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+
+          clearInterval(lagTimer);
+          if (recorderState) {
+            metrics.recordingImpact = await recorderState.stop();
+          }
+
+          // Graceful Worker dispose + hard terminate()
+          await new Promise((resolve) => {
+            const to = setTimeout(resolve, 1500);
+            const prevHandler = worker.onmessage;
+            worker.onmessage = (e) => {
+              if (e.data?.type === 'disposed') { clearTimeout(to); resolve(); }
+              else prevHandler?.(e);
+            };
+            worker.postMessage({ type: 'dispose' });
+          });
+          worker.terminate();
+
+          try { sourceNode.disconnect(); } catch {}
+          try { workletNode.disconnect(); } catch {}
+          try { muteGain.disconnect(); } catch {}
+          tappedTrack.stop();
+          if (ownedStream) ownedStream.getTracks().forEach((t) => t.stop());
+          await audioCtx.close();
+
+          const totalWallSec = (performance.now() - startedAtMs) / 1000;
+          const totalInferMs = metrics.inferenceRuns.reduce((s, r) => s + r.inferMs, 0);
+          const finalRuns = metrics.inferenceRuns.filter((r) => r.kind === 'final');
+          const totalAudioWindowSec = finalRuns.reduce((s, r) => s + r.windowDurSec, 0);
+
+          const report = {
+            ...metrics,
+            totalSessionWallSec: +totalWallSec.toFixed(3),
+            totalInferMs: +totalInferMs.toFixed(1),
+            sustainedWallRtf: +(totalInferMs / 1000 / Math.max(0.1, totalWallSec)).toFixed(3),
+            finalWindowRtf: +(finalRuns.reduce((s, r) => s + r.inferMs, 0) / 1000 / Math.max(0.1, totalAudioWindowSec)).toFixed(3),
+            maxMainThreadLagMs: +maxMainLagMs.toFixed(1),
+            heapAfterCleanupMB: performance.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(1) : null,
+            workerRecycleCount: recycleCount,
+            controllerStats: controller.stats,
+            committedText: controller.committedText,
+            committedChunks: controller.committedChunks,
+            accuracy: referenceText ? wer(referenceText, controller.committedText) : null,
+            outcome: 'completed',
+          };
+          lastReport = report;
+          $('out').textContent = JSON.stringify(report, null, 2);
+          setStatus('Stopped & Worker terminated');
+          updateUiButtons('idle');
+          return report;
+        },
+        getStats() {
+          return { ...controller.stats, bufferedFrames: controller.frames.length, pendingJobs: controller.pendingJobs.length, inFlight: controller.inFlight };
+        },
+      };
+      return session;
+    }
+
+    window.__phase1bLive = {
+      startLiveCapture,
+      pause: () => session?.pause(),
+      resume: () => session?.resume(),
+      stop: () => session?.stop(),
+      getStats: () => session?.getStats(),
+      getLastReport: () => lastReport,
+    };
+
+    $('startMic').onclick = () => startLiveCapture({ sourceType: 'mic', recordCanvas: false }).catch((e) => { setStatus('Mic error: ' + e.message); updateUiButtons('idle'); });
+    $('startScreen').onclick = () => startLiveCapture({ sourceType: 'screen', recordCanvas: false }).catch((e) => { setStatus('Screen error: ' + e.message); updateUiButtons('idle'); });
+    $('pauseBtn').onclick = () => session?.pause();
+    $('resumeBtn').onclick = () => session?.resume();
+    $('stopBtn').onclick = () => session?.stop();
+    $('downloadBtn').onclick = () => {
+      if (!lastReport) return;
+      const url = URL.createObjectURL(new Blob([JSON.stringify(lastReport, null, 2)], { type: 'application/json' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `live-transcription-poc-${Date.now()}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+  </script>
+</body>
+</html>

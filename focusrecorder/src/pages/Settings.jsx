@@ -85,7 +85,7 @@ function Settings() {
   }, []);
 
   useEffect(() => {
-    updateStorageEstimate();
+    Promise.resolve().then(() => updateStorageEstimate());
   }, [updateStorageEstimate]);
 
   // ── Enumerate camera / mic devices ───────────────────────────────────────
@@ -372,6 +372,53 @@ function Settings() {
             <div className="storage-bar">
               <div className="storage-fill" style={{ width: `${storageInfo.percent}%` }} />
             </div>
+          </div>
+        </section>
+
+        {/* ── Local AI Notes ── */}
+        <section className="settings-card">
+          <h2 className="card-title">🧠 Local AI Notes (Offline)</h2>
+          <div className="settings-list">
+            <SettingRow
+              label="Recorded transcription model"
+              sub="English-only browser-local Whisper Tiny (q8) keeps peak memory under 2 GB"
+            >
+              <select value={settings.aiAsrModel || "Xenova/whisper-tiny"} disabled>
+                <option value="Xenova/whisper-tiny">Whisper Tiny q8 (English · Safe RAM)</option>
+              </select>
+            </SettingRow>
+
+            <SettingRow
+              label="Transcription WASM threads"
+              sub="Use 1 thread on 8 GB systems to reduce peak memory; 2 threads runs faster"
+            >
+              <select
+                value={settings.aiAsrThreads ?? 1}
+                onChange={(e) => set("aiAsrThreads", Number(e.target.value))}
+              >
+                <option value={1}>Low Memory (1 thread · Recommended)</option>
+                <option value={2}>Balanced (2 threads)</option>
+              </select>
+            </SettingRow>
+
+            <SettingRow
+              label="Small-text OCR upscale (2×)"
+              sub="Upscale frames before OCR for tiny IDE fonts or dense terminals (slower)"
+            >
+              <Toggle
+                value={Boolean(settings.aiOcrSmallTextBoost)}
+                onChange={(v) => set("aiOcrSmallTextBoost", v)}
+              />
+            </SettingRow>
+
+            <SettingRow
+              label="Live transcription (Real-time)"
+              sub="Retained on roadmap — disabled in Phase 6B (concurrent 1080p capture exceeds 2 GB RAM gate)"
+            >
+              <span style={{ color: "#9ca3af", fontSize: "0.85rem", fontWeight: 600 }}>
+                Disabled (Roadmap)
+              </span>
+            </SettingRow>
           </div>
         </section>
 

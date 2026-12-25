@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { getAllRecordings, deleteRecording, updateRecording } from "../services/db";
 import { convertToMp4 } from "../utils/mp4Converter";
+import { aiScheduler } from "../services/ai/aiScheduler";
 import "./Library.css";
 
 const TAGS = ["All", "Demo", "Meeting", "Tutorial", "Debug", "Review", "Screen"];
@@ -347,6 +348,7 @@ function Library() {
 
     // For any older legacy WebM recording, convert to MP4
     setConvertingIds((prev) => ({ ...prev, [rec.id]: true }));
+    aiScheduler.setBusy("export", true);
     try {
       const mp4Blob = await convertToMp4(rec.blob);
       const url = URL.createObjectURL(mp4Blob);
@@ -365,6 +367,7 @@ function Library() {
         a.click();
       }
     } finally {
+      aiScheduler.setBusy("export", false);
       setConvertingIds((prev) => { const next = { ...prev }; delete next[rec.id]; return next; });
     }
   }, [blobUrls]);
